@@ -1,0 +1,130 @@
+package metrics
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const testProcDir = "../../testdata/proc"
+
+func TestCollectFixture(t *testing.T) {
+	diskPath := t.TempDir()
+	snap := Collect(testProcDir, diskPath)
+	if len(snap.Errors) != 0 {
+		t.Fatalf("unexpected errors: %v", snap.Errors)
+	}
+	if snap.CollectedAt == "" {
+		t.Fatal("CollectedAt is empty")
+	}
+	if snap.Load1 == nil || *snap.Load1 != 0.50 {
+		t.Fatalf("Load1 = %v, want 0.50", snap.Load1)
+	}
+	if snap.Load5 == nil || *snap.Load5 != 0.25 {
+		t.Fatalf("Load5 = %v, want 0.25", snap.Load5)
+	}
+	if snap.Load15 == nil || *snap.Load15 != 0.10 {
+		t.Fatalf("Load15 = %v, want 0.10", snap.Load15)
+	}
+	if snap.UptimeSeconds == nil || *snap.UptimeSeconds != 12345.67 {
+		t.Fatalf("UptimeSeconds = %v, want 12345.67", snap.UptimeSeconds)
+	}
+	if snap.MemoryTotalBytes == nil || *snap.MemoryTotalBytes != 16384000*1024 {
+		t.Fatalf("MemoryTotalBytes = %v, want %d", snap.MemoryTotalBytes, 16384000*1024)
+	}
+	if snap.MemoryAvailableBytes == nil || *snap.MemoryAvailableBytes != 8192000*1024 {
+		t.Fatalf("MemoryAvailableBytes = %v, want %d", snap.MemoryAvailableBytes, 8192000*1024)
+	}
+	if snap.MemoryUsedPct == nil || *snap.MemoryUsedPct != 50 {
+		t.Fatalf("MemoryUsedPct = %v, want 50", snap.MemoryUsedPct)
+	}
+	if snap.DiskPath != diskPath {
+		t.Fatalf("DiskPath = %q, want %q", snap.DiskPath, diskPath)
+	}
+	if snap.DiskTotalBytes == nil || *snap.DiskTotalBytes == 0 {
+		t.Fatalf("DiskTotalBytes = %v, want positive", snap.DiskTotalBytes)
+	}
+	if snap.DiskUsedBytes == nil || *snap.DiskUsedBytes > *snap.DiskTotalBytes {
+		t.Fatalf("DiskUsedBytes = %v, want <= total %d", snap.DiskUsedBytes, *snap.DiskTotalBytes)
+	}
+	if snap.DiskUsedPct == nil {
+		t.Fatal("DiskUsedPct is nil")
+	}
+}
+
+func TestCollectMissingSourcesAreNilNotZero(t *testing.T) {
+	missingProc := filepath.Join(t.TempDir(), "missing-proc")
+	missingDisk := filepath.Join(t.TempDir(), "missing-disk")
+	snap := Collect(missingProc, missingDisk)
+	if len(snap.Errors) < 4 {
+		t.Fatalf("errors = %v, want loadavg, uptime, meminfo and disk errors", snap.Errors)
+	}
+	joined := strings.Join(snap.Errors, "\n")
+	for _, want := range []string{"loadavg", "uptime", "meminfo", "disk"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("errors do not mention %q: %v", want, snap.Errors)
+		}
+	}
+	if snap.Load1 != nil || snap.UptimeSeconds != nil || snap.MemoryTotalBytes != nil ||
+		snap.MemoryAvailableBytes != nil || snap.MemoryUsedPct != nil ||
+		snap.DiskTotalBytes != nil || snap.DiskUsedPct != nil {
+		t.Fatalf("unavailable metrics must stay nil: %+v", snap)
+	}
+}
+
+func TestCollectMissingMemAvailable(t *testing.T) {
+	procDir := t.TempDir()
+	writeFile(t, filepath.Join(procDir, "meminfo"), "MemTotal: 1024 kB\n")
+	snap := Collect(procDir, t.TempDir())
+	if snap.MemoryTotalBytes == nil || *snap.MemoryTotalBytes != 1024*1024 {
+		t.Fatalf("MemoryTotalBytes = %v, want %d", snap.MemoryTotalBytes, 1024*1024)
+	}
+	if snap.MemoryAvailableBytes != nil || snap.MemoryUsedPct != nil {
+		t.Fatalf("missing MemAvailable must not produce values: %+v", snap)
+	}
+	if !contains(snap.Errors, "MemAvailable missing") {
+		t.Fatalf("errors = %v, want MemAvailable missing", snap.Errors)
+	}
+}
+
+func TestCollectAvailableAboveTotal(t *testing.T) {
+	procDir := t.TempDir()
+	writeFile(t, filepath.Join(procDir, "meminfo"), "MemTotal: 100 kB\nMemAvailable: 200 kB\n")
+	snap := Collect(procDir, t.TempDir())
+	if snap.MemoryUsedPct != nil {
+		t.Fatalf("MemoryUsedPct = %v, want nil", *snap.MemoryUsedPct)
+	}
+	if !contains(snap.Errors, "exceeds MemTotal") {
+		t.Fatalf("errors = %v, want exceeds MemTotal", snap.Errors)
+	}
+}
+
+func TestCollectEmptyPaths(t *testing.T) {
+	snap := Collect("", "")
+	if len(snap.Errors) != 2 {
+		t.Fatalf("errors = %v, want empty proc/disk path errors", snap.Errors)
+	}
+	if !contains(snap.Errors, "proc dir is empty") || !contains(snap.Errors, "disk path is empty") {
+		t.Fatalf("errors = %v", snap.Errors)
+	}
+}
+
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if strings.Contains(value, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}

@@ -1,0 +1,9 @@
+{
+  "schema": "remdeskrmm/policy/v1",
+  "thresholds": {
+    "load1_per_cpu_warn": 1.5,
+    "memory_used_pct_warn": 85,
+    "disk_used_pct_warn": 85,
+    "disk_path": "/"
+  }
+}

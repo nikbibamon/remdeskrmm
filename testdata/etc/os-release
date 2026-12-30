@@ -1,0 +1,4 @@
+NAME="Test Linux"
+PRETTY_NAME="Test Linux 1.0"
+ID=test
+VERSION_ID="1.0"
