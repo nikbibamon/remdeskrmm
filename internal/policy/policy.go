@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 )
@@ -115,10 +116,11 @@ func scanValue(decoder *json.Decoder) error {
 			if !ok {
 				return errors.New("object key is not a string")
 			}
-			if _, exists := seen[key]; exists {
+			normalized := strings.ToLower(key)
+			if _, exists := seen[normalized]; exists {
 				return fmt.Errorf("duplicate key %q", key)
 			}
-			seen[key] = struct{}{}
+			seen[normalized] = struct{}{}
 			if err := scanValue(decoder); err != nil {
 				return err
 			}
@@ -237,12 +239,18 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 			check.Status = StatusUnknown
 			check.Detail = "cpu count unavailable"
 		default:
-			value := round2(*snap.Load1 / float64(cpuCount))
-			check.Value = &value
-			if value >= threshold {
-				check.Status = StatusWarn
+			raw := *snap.Load1 / float64(cpuCount)
+			if !finiteNonNegative(raw) || raw > math.MaxFloat64/100 {
+				check.Status = StatusUnknown
+				check.Detail = "load1 value out of range"
 			} else {
-				check.Status = StatusOK
+				value := round2(raw)
+				check.Value = &value
+				if value >= threshold {
+					check.Status = StatusWarn
+				} else {
+					check.Status = StatusOK
+				}
 			}
 		}
 		result.Checks = append(result.Checks, check)
@@ -250,10 +258,14 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 	if cfg.Thresholds.MemoryUsedPctWarn != nil {
 		threshold := *cfg.Thresholds.MemoryUsedPctWarn
 		check := Check{Name: "memory_used_pct", Threshold: threshold}
-		if snap.MemoryUsedPct == nil {
+		switch {
+		case snap.MemoryUsedPct == nil:
 			check.Status = StatusUnknown
 			check.Detail = "memory_used_pct metric unavailable"
-		} else {
+		case !finiteNonNegative(*snap.MemoryUsedPct):
+			check.Status = StatusUnknown
+			check.Detail = "memory_used_pct value is not finite and non-negative"
+		default:
 			value := *snap.MemoryUsedPct
 			check.Value = &value
 			if value >= threshold {
@@ -271,6 +283,9 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 		case snap.DiskUsedPct == nil:
 			check.Status = StatusUnknown
 			check.Detail = "disk_used_pct metric unavailable"
+		case !finiteNonNegative(*snap.DiskUsedPct):
+			check.Status = StatusUnknown
+			check.Detail = "disk_used_pct value is not finite and non-negative"
 		case snap.DiskPath != cfg.Thresholds.DiskPath:
 			check.Status = StatusUnknown
 			check.Detail = fmt.Sprintf("disk metric path %q does not match policy %q", snap.DiskPath, cfg.Thresholds.DiskPath)
@@ -300,6 +315,10 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 		result.Status = StatusWarn
 	}
 	return result
+}
+
+func finiteNonNegative(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
 }
 
 func round2(value float64) float64 {

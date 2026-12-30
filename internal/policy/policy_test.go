@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,6 +97,38 @@ func TestLoadRejectsDuplicateKeyMessage(t *testing.T) {
 	_, err := Load(path)
 	if err == nil || !strings.Contains(err.Error(), "duplicate key") {
 		t.Fatalf("err = %v, want duplicate key error", err)
+	}
+}
+
+func TestLoadRejectsCaseInsensitiveDuplicateKey(t *testing.T) {
+	path := writePolicy(t, `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80,"MEMORY_USED_PCT_WARN":null}}`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("err = %v, want duplicate key error", err)
+	}
+}
+
+func TestEvaluateLargeLoadAndNonFiniteValuesAreUnknown(t *testing.T) {
+	cfg := allThresholds()
+	snap := snapshotWith(f64(1e308), f64(math.Inf(1)), f64(math.NaN()), "/")
+	res := Evaluate(cfg, snap, 1)
+	if res.Status != StatusUnknown {
+		t.Fatalf("status = %q, want unknown", res.Status)
+	}
+	for _, check := range res.Checks {
+		if check.Status != StatusUnknown {
+			t.Fatalf("check %s status = %q, want unknown", check.Name, check.Status)
+		}
+		if check.Value != nil {
+			t.Fatalf("check %s value = %v, want nil", check.Name, *check.Value)
+		}
+		if check.Detail == "" {
+			t.Fatalf("check %s has empty detail", check.Name)
+		}
+	}
+	raw, err := json.Marshal(res)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("result JSON invalid: err=%v raw=%s", err, raw)
 	}
 }
 

@@ -70,6 +70,33 @@ func TestTickUnknown(t *testing.T) {
 	}
 }
 
+func TestTickLargeLoadIsUnknownAndSerializable(t *testing.T) {
+	cfg := &policy.Config{
+		Schema: policy.Schema,
+		Thresholds: policy.Thresholds{
+			Load1PerCPUWarn: f64(1),
+			DiskPath:        "/",
+		},
+	}
+	if err := policy.Validate(cfg); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	m := New(cfg, func() metrics.Snapshot {
+		return metrics.Snapshot{Load1: f64(1e308)}
+	}, fixedNow, 1)
+	event := m.Tick()
+	if event.Status != policy.StatusUnknown {
+		t.Fatalf("status = %q, want unknown", event.Status)
+	}
+	if event.Checks[0].Value != nil || event.Checks[0].Detail == "" {
+		t.Fatalf("check = %+v, want nil value and detail", event.Checks[0])
+	}
+	raw, err := json.Marshal(event)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("event JSON invalid: err=%v raw=%s", err, raw)
+	}
+}
+
 func TestRunEmitsJSONLines(t *testing.T) {
 	cfg := memoryConfig(t, 80)
 	m := New(cfg, func() metrics.Snapshot {
