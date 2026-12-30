@@ -132,6 +132,34 @@ func TestCollectEmptyPaths(t *testing.T) {
 	}
 }
 
+func TestCollectProcessesAndListeningPorts(t *testing.T) {
+	procDir := t.TempDir()
+	writeFile(t, filepath.Join(procDir, "loadavg"), "0.10 0.20 0.30 1/100 123\n")
+	writeFile(t, filepath.Join(procDir, "uptime"), "100.0 50.0\n")
+	writeFile(t, filepath.Join(procDir, "meminfo"), "MemTotal: 1000 kB\nMemAvailable: 500 kB\n")
+	writeFile(t, filepath.Join(procDir, "123", "comm"), "nginx\n")
+	writeFile(t, filepath.Join(procDir, "456", "comm"), "sshd\n")
+	writeFile(t, filepath.Join(procDir, "not-a-pid", "comm"), "ignored\n")
+	writeFile(t, filepath.Join(procDir, "net", "tcp"),
+		"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"+
+			"   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 0 10 0\n"+
+			"   1: 0100007F:0016 00000000:0000 08 00000000:00000000 00:00000000 00000000 0 0 0 10 0\n"+
+			"   malformed\n")
+	writeFile(t, filepath.Join(procDir, "net", "tcp6"),
+		"  sl  local_address                         remote_address                        st\n"+
+			"   0: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A\n")
+	snap := Collect(procDir, t.TempDir())
+	if len(snap.Errors) != 0 {
+		t.Fatalf("unexpected errors: %v", snap.Errors)
+	}
+	if strings.Join(snap.Processes, ",") != "nginx,sshd" {
+		t.Fatalf("processes = %v, want [nginx sshd]", snap.Processes)
+	}
+	if len(snap.ListeningPorts) != 2 || snap.ListeningPorts[0] != 80 || snap.ListeningPorts[1] != 8080 {
+		t.Fatalf("listening ports = %v, want [80 8080]", snap.ListeningPorts)
+	}
+}
+
 func contains(values []string, want string) bool {
 	for _, value := range values {
 		if strings.Contains(value, want) {

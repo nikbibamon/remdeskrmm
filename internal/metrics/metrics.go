@@ -5,7 +5,11 @@ package metrics
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,6 +31,8 @@ type Snapshot struct {
 	DiskAvailableBytes   *uint64  `json:"disk_available_bytes"`
 	DiskUsedBytes        *uint64  `json:"disk_used_bytes"`
 	DiskUsedPct          *float64 `json:"disk_used_pct"`
+	Processes            []string `json:"processes,omitempty"`
+	ListeningPorts       []int    `json:"listening_ports,omitempty"`
 	Errors               []string `json:"errors,omitempty"`
 }
 
@@ -43,6 +49,8 @@ func Collect(procDir, diskPath string) Snapshot {
 		collectLoad(&snap, filepath.Join(procDir, "loadavg"))
 		collectUptime(&snap, filepath.Join(procDir, "uptime"))
 		collectMemory(&snap, filepath.Join(procDir, "meminfo"))
+		collectProcesses(&snap, procDir)
+		collectListeningPorts(&snap, procDir)
 	}
 	if diskPath == "" {
 		snap.Errors = append(snap.Errors, "disk path is empty")
@@ -137,6 +145,87 @@ func collectDisk(snap *Snapshot, path string) {
 	}
 	pct := percent(used, usable)
 	snap.DiskUsedPct = &pct
+}
+
+func collectProcesses(snap *Snapshot, procDir string) {
+	entries, err := os.ReadDir(procDir)
+	if err != nil {
+		snap.Errors = append(snap.Errors, "processes: "+err.Error())
+		return
+	}
+	names := make(map[string]struct{})
+	for _, entry := range entries {
+		if !entry.IsDir() || !isDigits(entry.Name()) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(procDir, entry.Name(), "comm"))
+		if err != nil {
+			continue // process may exit while /proc is scanned
+		}
+		name := strings.TrimSpace(string(raw))
+		if name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	list := make([]string, 0, len(names))
+	for name := range names {
+		list = append(list, name)
+	}
+	sort.Strings(list)
+	snap.Processes = list
+}
+
+func collectListeningPorts(snap *Snapshot, procDir string) {
+	ports := make(map[int]struct{})
+	for _, name := range []string{"tcp", "tcp6"} {
+		raw, err := os.ReadFile(filepath.Join(procDir, "net", name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			snap.Errors = append(snap.Errors, "listening_ports: "+err.Error())
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 4 || fields[3] != "0A" {
+				continue
+			}
+			idx := strings.LastIndex(fields[1], ":")
+			if idx < 0 {
+				continue
+			}
+			port, err := strconv.ParseUint(fields[1][idx+1:], 16, 16)
+			if err != nil || port == 0 {
+				continue
+			}
+			ports[int(port)] = struct{}{}
+		}
+	}
+	if len(ports) == 0 {
+		return
+	}
+	list := make([]int, 0, len(ports))
+	for port := range ports {
+		list = append(list, port)
+	}
+	sort.Ints(list)
+	snap.ListeningPorts = list
+}
+
+func isDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func percent(part, total uint64) float64 {

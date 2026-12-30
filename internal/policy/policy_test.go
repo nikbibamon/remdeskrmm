@@ -252,6 +252,52 @@ func TestEvaluatePartialConfigAndNil(t *testing.T) {
 	}
 }
 
+func TestEvaluateRequiredProcessesAndPorts(t *testing.T) {
+	cfg, err := Load(writePolicy(t, `{"schema":"remdeskrmm/policy/v1","thresholds":{"required_processes":["nginx","sshd"],"required_ports":[443,8080]}}`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	snap := snapshotWith(nil, nil, nil, "/")
+	snap.Processes = []string{"nginx", "sshd"}
+	snap.ListeningPorts = []int{443, 8080}
+	res := Evaluate(cfg, snap, 4)
+	if res.Status != StatusOK || len(res.Checks) != 4 {
+		t.Fatalf("all checks ok result = %+v", res)
+	}
+	if res.Checks[0].Name != "process:nginx" || res.Checks[2].Name != "port:443" {
+		t.Fatalf("check names = %+v", res.Checks)
+	}
+
+	snap.Processes = []string{"nginx"}
+	snap.ListeningPorts = []int{443}
+	res = Evaluate(cfg, snap, 4)
+	if res.Status != StatusWarn {
+		t.Fatalf("missing process status = %q, want warn", res.Status)
+	}
+	if res.Checks[1].Status != StatusWarn || !strings.Contains(res.Checks[1].Detail, "not running") {
+		t.Fatalf("missing process check = %+v", res.Checks[1])
+	}
+	if res.Checks[3].Status != StatusWarn || !strings.Contains(res.Checks[3].Detail, "not listening") {
+		t.Fatalf("missing port check = %+v", res.Checks[3])
+	}
+}
+
+func TestLoadRejectsInvalidRequiredChecks(t *testing.T) {
+	cases := []string{
+		`{"schema":"remdeskrmm/policy/v1","thresholds":{"required_processes":[""]}}`,
+		`{"schema":"remdeskrmm/policy/v1","thresholds":{"required_processes":[" nginx"]}}`,
+		`{"schema":"remdeskrmm/policy/v1","thresholds":{"required_processes":["nginx","nginx"]}}`,
+		`{"schema":"remdeskrmm/policy/v1","thresholds":{"required_ports":[0]}}`,
+		`{"schema":"remdeskrmm/policy/v1","thresholds":{"required_ports":[65536]}}`,
+		`{"schema":"remdeskrmm/policy/v1","thresholds":{"required_ports":[443,443]}}`,
+	}
+	for _, raw := range cases {
+		if _, err := Load(writePolicy(t, raw)); err == nil {
+			t.Errorf("Load accepted invalid required checks: %s", raw)
+		}
+	}
+}
+
 func TestEvaluateRoundsLoad(t *testing.T) {
 	cfg := &Config{Schema: Schema, Thresholds: Thresholds{Load1PerCPUWarn: f64(0.33), DiskPath: "/"}}
 	snap := snapshotWith(f64(1.0), nil, nil, "/")
