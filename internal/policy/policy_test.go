@@ -68,15 +68,18 @@ func TestLoadExample(t *testing.T) {
 
 func TestLoadRejectsInvalid(t *testing.T) {
 	cases := map[string]string{
-		"invalid json":    `{`,
-		"wrong schema":    `{"schema":"other","thresholds":{"memory_used_pct_warn":80}}`,
-		"no thresholds":   `{"schema":"remdeskrmm/policy/v1","thresholds":{}}`,
-		"unknown field":   `{"schema":"remdeskrmm/policy/v1","thresholds":{"load1_per_cpu_warn":1},"extra":true}`,
-		"negative load":   `{"schema":"remdeskrmm/policy/v1","thresholds":{"load1_per_cpu_warn":-1}}`,
-		"zero memory":     `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":0}}`,
-		"memory over 100": `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":101}}`,
-		"disk over 100":   `{"schema":"remdeskrmm/policy/v1","thresholds":{"disk_used_pct_warn":100.1}}`,
-		"trailing data":   `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80}} {}`,
+		"invalid json":             `{`,
+		"wrong schema":             `{"schema":"other","thresholds":{"memory_used_pct_warn":80}}`,
+		"no thresholds":            `{"schema":"remdeskrmm/policy/v1","thresholds":{}}`,
+		"unknown field":            `{"schema":"remdeskrmm/policy/v1","thresholds":{"load1_per_cpu_warn":1},"extra":true}`,
+		"negative load":            `{"schema":"remdeskrmm/policy/v1","thresholds":{"load1_per_cpu_warn":-1}}`,
+		"zero memory":              `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":0}}`,
+		"memory over 100":          `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":101}}`,
+		"disk over 100":            `{"schema":"remdeskrmm/policy/v1","thresholds":{"disk_used_pct_warn":100.1}}`,
+		"trailing data":            `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80}} {}`,
+		"duplicate threshold":      `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80,"memory_used_pct_warn":10}}`,
+		"duplicate threshold null": `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80,"memory_used_pct_warn":null}}`,
+		"duplicate root key":       `{"schema":"remdeskrmm/policy/v1","schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80}}`,
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -84,6 +87,14 @@ func TestLoadRejectsInvalid(t *testing.T) {
 				t.Fatal("expected error")
 			}
 		})
+	}
+}
+
+func TestLoadRejectsDuplicateKeyMessage(t *testing.T) {
+	path := writePolicy(t, `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80,"memory_used_pct_warn":null}}`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("err = %v, want duplicate key error", err)
 	}
 }
 

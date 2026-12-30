@@ -1,9 +1,11 @@
 package monitor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +93,54 @@ func TestRunEmitsJSONLines(t *testing.T) {
 		if event.Schema != EventSchema || event.Status != policy.StatusOK {
 			t.Fatalf("line %d event = %+v", i, event)
 		}
+	}
+}
+
+func TestRunContinuesAfterUnknownTick(t *testing.T) {
+	cfg := memoryConfig(t, 80)
+	calls := 0
+	m := New(cfg, func() metrics.Snapshot {
+		calls++
+		if calls == 1 {
+			return metrics.Snapshot{}
+		}
+		return metrics.Snapshot{MemoryUsedPct: f64(85)}
+	}, fixedNow, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		err := m.Run(ctx, time.Millisecond, pw)
+		_ = pw.Close()
+		errCh <- err
+	}()
+	scanner := bufio.NewScanner(pr)
+	var events []Event
+	for scanner.Scan() {
+		var event Event
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			t.Fatalf("invalid event JSON: %v (%q)", err, scanner.Text())
+		}
+		events = append(events, event)
+		if len(events) == 2 {
+			cancel()
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scanner: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(events) < 2 {
+		t.Fatalf("events = %d, want at least 2", len(events))
+	}
+	if events[0].Status != policy.StatusUnknown {
+		t.Fatalf("first status = %q, want unknown", events[0].Status)
+	}
+	if events[1].Status != policy.StatusWarn {
+		t.Fatalf("second status = %q, want warn", events[1].Status)
 	}
 }
 

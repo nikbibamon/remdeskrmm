@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +98,27 @@ func TestCollectAvailableAboveTotal(t *testing.T) {
 	}
 	if !contains(snap.Errors, "exceeds MemTotal") {
 		t.Fatalf("errors = %v, want exceeds MemTotal", snap.Errors)
+	}
+}
+
+func TestCollectInvalidValuesBecomeErrorsAndNull(t *testing.T) {
+	procDir := t.TempDir()
+	writeFile(t, filepath.Join(procDir, "loadavg"), "NaN 0 0\n")
+	writeFile(t, filepath.Join(procDir, "uptime"), "-1 0\n")
+	writeFile(t, filepath.Join(procDir, "meminfo"), "MemTotal: 1024\nMemAvailable: 512 kB\n")
+	snap := Collect(procDir, t.TempDir())
+	if snap.Load1 != nil || snap.UptimeSeconds != nil || snap.MemoryUsedPct != nil {
+		t.Fatalf("invalid values must stay nil: %+v", snap)
+	}
+	joined := strings.Join(snap.Errors, "\n")
+	for _, want := range []string{"loadavg", "uptime", "meminfo"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("errors do not mention %q: %v", want, snap.Errors)
+		}
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("snapshot JSON invalid: err=%v raw=%s", err, raw)
 	}
 }
 

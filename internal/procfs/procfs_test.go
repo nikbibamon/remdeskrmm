@@ -27,13 +27,20 @@ func TestReadLoadavgFixture(t *testing.T) {
 }
 
 func TestReadLoadavgRejectsMalformed(t *testing.T) {
-	short := writeTestFile(t, "loadavg", "1.0 2.0\n")
-	if _, _, _, err := ReadLoadavg(short); err == nil {
-		t.Fatal("expected error for short loadavg")
+	cases := map[string]string{
+		"short":    "1.0 2.0\n",
+		"not num":  "abc 2.0 3.0\n",
+		"nan":      "NaN 0 0\n",
+		"inf":      "+Inf 0 0\n",
+		"negative": "-1 0 0\n",
 	}
-	invalid := writeTestFile(t, "loadavg", "abc 2.0 3.0\n")
-	if _, _, _, err := ReadLoadavg(invalid); err == nil {
-		t.Fatal("expected error for non-numeric loadavg")
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeTestFile(t, "loadavg", content)
+			if _, _, _, err := ReadLoadavg(path); err == nil {
+				t.Fatal("expected error")
+			}
+		})
 	}
 	if _, _, _, err := ReadLoadavg(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("expected error for missing loadavg")
@@ -51,6 +58,18 @@ func TestReadUptimeFixture(t *testing.T) {
 	empty := writeTestFile(t, "uptime", "\n")
 	if _, err := ReadUptime(empty); err == nil {
 		t.Fatal("expected error for empty uptime")
+	}
+	for name, content := range map[string]string{
+		"nan":      "NaN 0\n",
+		"inf":      "+Inf 0\n",
+		"negative": "-1 0\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeTestFile(t, "uptime", content)
+			if _, err := ReadUptime(path); err == nil {
+				t.Fatal("expected error")
+			}
+		})
 	}
 }
 
@@ -74,6 +93,9 @@ func TestReadMeminfoRejectsMalformed(t *testing.T) {
 	cases := map[string]string{
 		"missing value": "MemTotal:\n",
 		"not a number":  "MemTotal: abc kB\n",
+		"missing unit":  "MemTotal: 1024\n",
+		"unknown unit":  "MemTotal: 1024 MB\n",
+		"overflow":      "MemTotal: 18446744073709551615 kB\n",
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {

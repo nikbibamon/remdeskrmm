@@ -116,6 +116,31 @@ func TestCheckExitCodes(t *testing.T) {
 	})
 }
 
+func TestCheckInvalidMetricExitUnknown(t *testing.T) {
+	procDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(procDir, "loadavg"), []byte("NaN 0 0\n"), 0o600); err != nil {
+		t.Fatalf("write loadavg: %v", err)
+	}
+	cfg := writeConfig(t, `{"schema":"remdeskrmm/policy/v1","thresholds":{"load1_per_cpu_warn":1}}`)
+	code, stdout, stderr := runCLI("check", "-config", cfg, "-proc-dir", procDir)
+	if code != exitError || stderr != "" {
+		t.Fatalf("code=%d stderr=%q, want 2 with JSON output", code, stderr)
+	}
+	var out struct {
+		Status          string   `json:"status"`
+		CollectionError []string `json:"collection_errors"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("invalid JSON: %v (%q)", err, stdout)
+	}
+	if out.Status != "unknown" {
+		t.Fatalf("status = %q, want unknown", out.Status)
+	}
+	if len(out.CollectionError) == 0 {
+		t.Fatal("collection_errors is empty")
+	}
+}
+
 func TestCheckConfigErrors(t *testing.T) {
 	if code, _, _ := runCLI("check"); code != exitError {
 		t.Fatalf("missing --config code=%d, want 2", code)

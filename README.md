@@ -3,7 +3,7 @@
 **Early-stage Linux monitoring agent written in Go.**
 
 RemDesk RMM is a separate open-core project from [RemDesk](https://github.com/nikbibamon/remdesk).
-The current v0.1 release is a local monitoring agent: it collects system inventory and metrics,
+The current v0.1 prototype is a local monitoring agent: it collects system inventory and metrics,
 evaluates configurable thresholds, and emits structured JSON/JSONL output.
 
 It does **not** open network connections, expose sockets, execute shell commands, or manage a
@@ -72,18 +72,31 @@ exits.
 ```
 
 A configured check is `warn` when its value is **at or above** the threshold. `disk_path`
-defaults to `/`. Unknown fields, a wrong schema, non-positive thresholds, or percentages above
-100 are rejected.
+defaults to `/`. Duplicate keys, unknown fields, a wrong schema, non-positive thresholds, or
+percentages above 100 are rejected.
+
+Overall status precedence: `unknown` outranks `warn`, and `warn` outranks `ok`. The
+`load1_per_cpu` value is rounded to two decimals before comparison; memory and disk percentages
+are also reported rounded to two decimals.
 
 ## Measurement rules
 
 - An unavailable metric is `null` in JSON and listed in `errors`; it is never replaced by zero.
 - `check` reports `unknown` when a configured metric could not be collected, and exits with code 2.
-- The agent reads only `/proc` files and `statfs` for the configured disk path.
-- The agent does not require root, does not open network connections, and does not execute
-  commands.
+- Sources by command:
+  - `inventory`: hostname, `os-release` (`/etc/os-release` by default),
+    `/proc/sys/kernel/osrelease`, `/proc/meminfo`;
+  - `metrics`: `/proc/loadavg`, `/proc/uptime`, `/proc/meminfo`, and `statfs` for `disk_path`;
+  - `check`: policy JSON file plus the same `/proc` and `statfs` sources;
+  - `run`: same sources as `check`, emitted as JSONL events.
+- `disk_path` may point to a local or network-mounted filesystem; `statfs` is a kernel
+  filesystem-status call and does not open a socket itself, though a network mount may involve
+  network filesystem traffic.
+- The agent does not require root, opens no network connections, and does not execute commands.
+- `check` output reports collection problems in `collection_errors`; `run` events include the
+  same `errors` array inside `metrics`.
 - Output is deterministic JSON with explicit schema identifiers; fixtures under `testdata/`
-  cover parsing, missing data, and threshold boundaries.
+  cover parsing, missing data, duplicate policy keys, malformed numbers, and threshold boundaries.
 
 ## Project layout
 

@@ -62,6 +62,9 @@ func Load(path string) (*Config, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var cfg Config
+	if err := rejectDuplicateKeys(raw); err != nil {
+		return nil, fmt.Errorf("parse policy: %w", err)
+	}
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse policy: %w", err)
 	}
@@ -72,6 +75,79 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// rejectDuplicateKeys walks the raw JSON tokens before decoding. encoding/json
+// silently keeps the last duplicate field, which could disable a configured
+// threshold or replace it with null.
+func rejectDuplicateKeys(raw []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := scanValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func scanValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return errors.New("object key is not a string")
+			}
+			if _, exists := seen[key]; exists {
+				return fmt.Errorf("duplicate key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := scanValue(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if closing != json.Delim('}') {
+			return errors.New("expected closing object")
+		}
+		return nil
+	case '[':
+		for decoder.More() {
+			if err := scanValue(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if closing != json.Delim(']') {
+			return errors.New("expected closing array")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected delimiter %q", delimiter)
+	}
 }
 
 func ensureEOF(decoder *json.Decoder) error {
