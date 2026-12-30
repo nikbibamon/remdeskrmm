@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
@@ -150,6 +151,34 @@ func (s *Server) appendHistoryLocked(nodeID, receivedAt string, snapshot metrics
 		return err
 	}
 	return nil
+}
+
+func (s *Server) readNodeHistory(nodeID string, limit int) ([]HistoryEntry, error) {
+	raw, err := os.ReadFile(s.historyPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []HistoryEntry{}, nil
+		}
+		return nil, err
+	}
+	entries := make([]HistoryEntry, 0)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry HistoryEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			return nil, fmt.Errorf("history contains invalid JSON")
+		}
+		if entry.NodeID == nodeID {
+			entries = append(entries, entry)
+		}
+	}
+	if limit > 0 && len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	return entries, nil
 }
 
 func inventoryChanges(previous, current inventory.Inventory) []FieldChange {

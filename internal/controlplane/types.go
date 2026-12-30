@@ -56,6 +56,22 @@ type NodeView struct {
 	ActiveAlerts     int                  `json:"active_alerts"`
 }
 
+type NodeSummary struct {
+	ID           string            `json:"id"`
+	Name         string            `json:"name,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	CreatedAt    string            `json:"created_at"`
+	LastSeen     string            `json:"last_seen,omitempty"`
+	Status       string            `json:"status"`
+	ActiveAlerts int               `json:"active_alerts"`
+}
+
+type HistoryEntry struct {
+	NodeID     string           `json:"node_id"`
+	ReceivedAt string           `json:"received_at"`
+	Metrics    metrics.Snapshot `json:"metrics"`
+}
+
 type stateFile struct {
 	Nodes  map[string]*Node  `json:"nodes"`
 	Alerts map[string]*Alert `json:"alerts"`

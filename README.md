@@ -99,18 +99,20 @@ are also reported rounded to two decimals.
 ## Fleet observation (server + agent)
 
 The control plane stores state in JSON under `--state-dir` (`state.json`, `metrics.jsonl`,
-`audit.jsonl`); no database or third-party Go module is required. Admin and node tokens must
-live in files with no group/other permissions (`0600` checker on startup and per send). Node
-tokens are stored only as SHA-256 hashes; the plaintext token is returned once on creation or
-rotation. The audit file is opened append-only, verified before the server starts, and
-verified again by the audit endpoint/CLI; a tampered chain fails verification.
+`audit.jsonl`); no database or third-party Go module is required. Admin, optional read-only,
+and node tokens must live in files with no group/other permissions (`0600` checker on startup
+and per send). Node tokens are stored only as SHA-256 hashes; the plaintext token is returned
+once on creation or rotation. The audit file is opened append-only, verified before the server
+starts, and verified again by the audit endpoint/CLI; a tampered chain fails verification.
 
 ```bash
-# 1. Admin token and policy
+# 1. Admin/read token and policy
 head -c 32 /dev/urandom | base64 > var/admin.token && chmod 600 var/admin.token
+head -c 32 /dev/urandom | base64 > var/read.token && chmod 600 var/read.token
 # 2. Start control plane (add -tls-cert/-tls-key for native HTTPS; otherwise put it behind TLS)
 ./bin/remdeskrmm server -addr 127.0.0.1:8091 -state-dir var/controlplane \
-  -admin-token-file var/admin.token -policy examples/policy.json
+  -admin-token-file var/admin.token -read-token-file var/read.token \
+  -policy examples/policy.json
 
 # 3. Enroll a node (returns token once) and save it with 0600
 curl -sS -X POST http://127.0.0.1:8091/api/v1/nodes \
@@ -124,21 +126,41 @@ chmod 600 var/node.token
   -token-file var/node.token -queue-file var/agent-queue.jsonl -once
 ```
 
-API (admin bearer token unless marked node):
+API auth: `GET` routes and `POST /mcp` accept admin or optional read-only token; mutation
+routes (`POST /api/v1/nodes`, rotate/revoke, alert ack) require admin. Heartbeat requires a
+node token.
 
 | Method and path | Purpose |
 |---|---|
-| `POST /api/v1/nodes` | Create node; returns plaintext token once |
+| `POST /api/v1/nodes` | Create node; returns plaintext token once (admin) |
 | `GET /api/v1/nodes` | List nodes with online/offline status, latest metrics and active alert count |
 | `GET /api/v1/nodes/{id}` | Node detail, inventory changes and alerts |
 | `GET /api/v1/nodes/{id}/metrics?limit=N` | Recent metric history (default 100, max 1000) |
-| `POST /api/v1/nodes/{id}/rotate-token` | Rotate token; old token stops working |
-| `DELETE /api/v1/nodes/{id}/token` | Revoke node token |
+| `POST /api/v1/nodes/{id}/rotate-token` | Rotate token; old token stops working (admin) |
+| `DELETE /api/v1/nodes/{id}/token` | Revoke node token (admin) |
 | `POST /api/v1/heartbeat` | Node heartbeat (node bearer token, HTTPS) |
 | `GET /api/v1/alerts?status=firing\|resolved&node_id=...` | List threshold alerts |
-| `POST /api/v1/alerts/{id}/ack` | Acknowledge a firing alert (`{\"actor\":\"...\"}`) |
+| `POST /api/v1/alerts/{id}/ack` | Acknowledge a firing alert (`{\"actor\":\"...\"}`) (admin) |
 | `GET /api/v1/audit?limit=N` | Recent hash-chained audit entries (default 100, max 1000) |
 | `GET /api/v1/audit/verify` | Verify sequence, previous-link and entry hashes; reports `valid`/`error` |
+| `POST /mcp` | Read-only MCP JSON-RPC endpoint (admin or read-only token) |
+
+### Read-only MCP endpoint
+
+`POST /mcp` implements MCP JSON-RPC methods `initialize`, `ping`, `tools/list` and
+`tools/call` with protocol version `2024-11-05`. All tools are read-only; there is no
+mutation, shell or remote execution tool. Responses are JSON (`application/json`), not SSE.
+
+```bash
+curl -sS http://127.0.0.1:8091/mcp \
+  -H "Authorization: Bearer $(cat var/read.token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Tools: `rmm_nodes_list`, `rmm_node_get`, `rmm_alerts_list`, `rmm_metrics_history`,
+`rmm_audit_list`, `rmm_audit_verify`. Tool results are returned in MCP `content[].text` as
+JSON; tool-level validation errors set `isError: true`.
 
 Behaviour:
 - The agent requires an `https://` server URL, verifies certificates, and supports `-ca-file`
@@ -155,9 +177,11 @@ Behaviour:
   JSONL with `seq`, `prev_hash` and `hash`; `audit verify` / `GET /api/v1/audit/verify` detects
   edits or reordering. It is a local hash chain, not an external anchor: a host administrator
   who rewrites the whole file can forge a new consistent chain until checkpoints are anchored.
-- Current limits: single-tenant control plane, no RBAC/SSO, no PostgreSQL/scale benchmark, no
-  shell/remote execution, no patch/RDP/file-manager. JSON state is for the observation prototype,
-  not a multi-tenant production store.
+- Optional read-only token cannot create/rotate/revoke nodes, ack alerts or call any MCP
+  mutation (MCP has read-only tools only). It must be a separate file and differ from admin.
+- Current limits: single-tenant control plane, two static roles only (no per-user accounts/SSO),
+  no PostgreSQL/scale benchmark, no shell/remote execution, no patch/RDP/file-manager. JSON state
+  is for the observation prototype, not a multi-tenant production store.
 
 ## Measurement rules
 
@@ -204,9 +228,9 @@ testdata/             synthetic /proc and os-release fixtures
 
 See [SECURITY.md](SECURITY.md). Local commands have no listener, outbound transport or command
 execution surface. `server` listens only on `-addr` (default loopback), and `agent` requires
-HTTPS with certificate verification. The audit hash chain is local-only and will need external
-checkpoint anchoring before claiming tamper-proof storage. There is still no shell or remote
-execution surface.
+HTTPS with certificate verification. `POST /mcp` is read-only and uses the same bearer auth as
+GET routes. The audit hash chain is local-only and will need external checkpoint anchoring
+before claiming tamper-proof storage. There is still no shell or remote execution surface.
 
 ## License
 
