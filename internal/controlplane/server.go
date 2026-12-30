@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nikbibamon/remdeskrmm/internal/auditlog"
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 	"github.com/nikbibamon/remdeskrmm/internal/policy"
@@ -37,6 +39,7 @@ type Config struct {
 	AdminTokenFile string
 	PolicyPath     string
 	StateDir       string
+	AuditFile      string
 	OfflineAfter   time.Duration
 	Now            func() time.Time
 }
@@ -46,6 +49,7 @@ type Server struct {
 	adminToken   string
 	policyCfg    *policy.Config
 	stateDir     string
+	auditPath    string
 	offlineAfter time.Duration
 	now          func() time.Time
 
@@ -55,6 +59,7 @@ type Server struct {
 	active     map[string]string
 	tokenIndex map[string]string
 	history    *os.File
+	audit      *auditlog.Logger
 	handler    http.Handler
 }
 
@@ -102,16 +107,36 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("open metrics history: %w", err)
 	}
 	s.history = history
+	auditPath := strings.TrimSpace(cfg.AuditFile)
+	if auditPath == "" {
+		auditPath = filepath.Join(cfg.StateDir, "audit.jsonl")
+	}
+	auditLog, err := auditlog.Open(auditPath)
+	if err != nil {
+		_ = history.Close()
+		return nil, fmt.Errorf("open audit log: %w", err)
+	}
+	s.auditPath = auditPath
+	s.audit = auditLog
 	s.handler = s.routes()
 	return s, nil
 }
 
-// Close closes the metrics history file.
+// Close closes the metrics history and audit files.
 func (s *Server) Close() error {
-	if s.history == nil {
-		return nil
+	var errs []error
+	if s.history != nil {
+		if err := s.history.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.history = nil
 	}
-	return s.history.Close()
+	if s.audit != nil {
+		if err := s.audit.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Handler returns the HTTP handler for the control plane API.
@@ -131,6 +156,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/heartbeat", s.requireNode(s.handleHeartbeat))
 	mux.HandleFunc("GET /api/v1/alerts", s.requireAdmin(s.handleListAlerts))
 	mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requireAdmin(s.handleAckAlert))
+	mux.HandleFunc("GET /api/v1/audit", s.requireAdmin(s.handleListAudit))
+	mux.HandleFunc("GET /api/v1/audit/verify", s.requireAdmin(s.handleVerifyAudit))
 	return mux
 }
 
@@ -250,6 +277,10 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		delete(s.nodes, id)
 		delete(s.tokenIndex, node.TokenHash)
 		writeError(w, http.StatusInternalServerError, "state_error", err.Error())
+		return
+	}
+	if err := s.audit.Append(at, "admin", "node.create", id, name); err != nil {
+		writeError(w, http.StatusInternalServerError, "audit_error", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -389,6 +420,10 @@ func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "state_error", err.Error())
 		return
 	}
+	if err := s.audit.Append(s.nowTimeString(), "admin", "node.rotate_token", id, ""); err != nil {
+		writeError(w, http.StatusInternalServerError, "audit_error", err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "token": token})
 }
 
@@ -410,6 +445,10 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 			s.tokenIndex[node.TokenHash] = id
 		}
 		writeError(w, http.StatusInternalServerError, "state_error", err.Error())
+		return
+	}
+	if err := s.audit.Append(s.nowTimeString(), "admin", "node.revoke_token", id, ""); err != nil {
+		writeError(w, http.StatusInternalServerError, "audit_error", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": true})
@@ -449,7 +488,13 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, authent
 	node.LatestMetrics = &snap
 	node.InventoryChanges = inventoryChanges(previousInventory, inv)
 	result := policy.Evaluate(s.policyCfg, snap, inv.CPUCount)
-	s.applyChecksLocked(node.ID, result.Checks, at)
+	events := s.applyChecksLocked(node.ID, result.Checks, at)
+	for _, event := range events {
+		if err := s.audit.Append(at, "agent", event.action, event.nodeID, event.detail); err != nil {
+			writeError(w, http.StatusInternalServerError, "audit_error", err.Error())
+			return
+		}
+	}
 	if err := s.appendHistoryLocked(node.ID, at, snap); err != nil {
 		writeError(w, http.StatusInternalServerError, "history_error", err.Error())
 		return
@@ -465,7 +510,14 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, authent
 	})
 }
 
-func (s *Server) applyChecksLocked(nodeID string, checks []policy.Check, at string) {
+type alertAuditEvent struct {
+	action string
+	nodeID string
+	detail string
+}
+
+func (s *Server) applyChecksLocked(nodeID string, checks []policy.Check, at string) []alertAuditEvent {
+	events := make([]alertAuditEvent, 0)
 	seen := make(map[string]struct{}, len(checks))
 	for _, check := range checks {
 		seen[check.Name] = struct{}{}
@@ -477,6 +529,11 @@ func (s *Server) applyChecksLocked(nodeID string, checks []policy.Check, at stri
 					alert.Status = "resolved"
 					alert.ResolvedAt = at
 					alert.Value = cloneFloat(check.Value)
+					events = append(events, alertAuditEvent{
+						action: "alert.resolved",
+						nodeID: nodeID,
+						detail: alert.ID + " (" + check.Name + ")",
+					})
 				}
 				delete(s.active, key)
 			}
@@ -502,6 +559,11 @@ func (s *Server) applyChecksLocked(nodeID string, checks []policy.Check, at stri
 			StartedAt: at,
 		}
 		s.active[key] = id
+		events = append(events, alertAuditEvent{
+			action: "alert.firing",
+			nodeID: nodeID,
+			detail: id + " (" + check.Name + ")",
+		})
 	}
 	prefix := nodeID + "|"
 	for key, id := range s.active {
@@ -515,9 +577,15 @@ func (s *Server) applyChecksLocked(nodeID string, checks []policy.Check, at stri
 		if alert, ok := s.alerts[id]; ok {
 			alert.Status = "resolved"
 			alert.ResolvedAt = at
+			events = append(events, alertAuditEvent{
+				action: "alert.resolved",
+				nodeID: nodeID,
+				detail: alert.ID + " (" + checkName + ")",
+			})
 		}
 		delete(s.active, key)
 	}
+	return events
 }
 
 func (s *Server) handleListAlerts(w http.ResponseWriter, r *http.Request) {
@@ -586,8 +654,52 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "state_error", err.Error())
 			return
 		}
+		if err := s.audit.Append(alert.AckedAt, actor, "alert.ack", alert.NodeID, alert.ID+" ("+alert.Check+")"); err != nil {
+			writeError(w, http.StatusInternalServerError, "audit_error", err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, cloneAlert(alert))
+}
+
+func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "bad_limit", "limit must be a positive integer")
+			return
+		}
+		if n > 1000 {
+			n = 1000
+		}
+		limit = n
+	}
+	entries, err := auditlog.Read(s.auditPath, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "audit_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":   len(entries),
+		"entries": entries,
+	})
+}
+
+func (s *Server) handleVerifyAudit(w http.ResponseWriter, _ *http.Request) {
+	count, err := auditlog.Verify(s.auditPath)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":   false,
+			"entries": count,
+			"error":   err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid":   true,
+		"entries": count,
+	})
 }
 
 func (s *Server) nodeViewLocked(node *Node) NodeView {

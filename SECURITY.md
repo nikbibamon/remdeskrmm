@@ -23,7 +23,8 @@ Please include the affected version/commit, reproduction steps, and the expected
 The observation prototype contains:
 
 - Local commands (`version`, `inventory`, `metrics`, `check`, `run`): no listening socket,
-  no outbound network transport, no shell execution, reads `/proc` and `statfs`.
+  no outbound network transport, no shell execution, reads `/proc` (including `/proc/*/comm`,
+  `/proc/net/tcp`, `/proc/net/tcp6`) and `statfs`.
 - `server`: single-tenant control-plane API; default listen address is `127.0.0.1:8091`.
   Native TLS is enabled with `-tls-cert`/`-tls-key`; otherwise put it behind a TLS reverse
   proxy. Admin and node tokens are read from files that must be `0600` (no group/other bits).
@@ -31,7 +32,12 @@ The observation prototype contains:
 - `agent`: requires an `https://` control-plane URL and verifies certificates (optional
   `-ca-file` for a private CA; no insecure-skip switch). On failure it stores heartbeats in a
   bounded local queue (default 100, oldest dropped).
-- Server evaluates thresholds on heartbeat; `unknown` is recorded as an alert, never as healthy.
+- Server evaluates threshold and required-process/port checks on heartbeat; `unknown` and
+  missing required processes/ports are alerts/warnings, never healthy.
+- The audit log is a local SHA-256 hash chain (`audit.jsonl`, fsynced per entry); the server
+  refuses to extend a broken chain and `/api/v1/audit/verify` / `audit verify` detect edits or
+  reordering. This is not tamper-proof against a host administrator who rewrites the entire
+  file; external checkpoint anchoring is still required.
 - No shell execution, no remote command execution, no file manager or remote desktop.
 
 Current limitations: single-tenant JSON state (not a multi-tenant production store), no

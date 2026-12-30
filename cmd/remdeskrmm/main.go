@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nikbibamon/remdeskrmm/internal/agent"
+	"github.com/nikbibamon/remdeskrmm/internal/auditlog"
 	"github.com/nikbibamon/remdeskrmm/internal/controlplane"
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
@@ -68,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdServer(args[1:], stdout, stderr)
 	case "agent":
 		return cmdAgent(args[1:], stdout, stderr)
+	case "audit":
+		return cmdAudit(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return exitOK
@@ -89,6 +92,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  run        Periodically emit metrics and check events as JSONL")
 	fmt.Fprintln(w, "  server     Run the fleet control plane (HTTPS/HTTP API)")
 	fmt.Fprintln(w, "  agent      Send HTTPS heartbeats with a bounded local queue")
+	fmt.Fprintln(w, "  audit      Verify the control-plane hash-chained audit log")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Local commands open no network connections and execute no commands.")
 }
@@ -385,6 +389,49 @@ func cmdAgent(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	return exitOK
+}
+
+type auditVerifyOutput struct {
+	Schema  string `json:"schema"`
+	File    string `json:"file"`
+	Valid   bool   `json:"valid"`
+	Entries int    `json:"entries"`
+	Error   string `json:"error,omitempty"`
+}
+
+func cmdAudit(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "verify" {
+		fmt.Fprintln(stderr, "usage: remdeskrmm audit verify --file <audit.jsonl>")
+		return exitError
+	}
+	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	file := fs.String("file", "", "path to audit.jsonl (required)")
+	if err := fs.Parse(args[1:]); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitError
+	}
+	if *file == "" {
+		fmt.Fprintln(stderr, "audit verify: --file is required")
+		return exitError
+	}
+	entries, err := auditlog.Verify(*file)
+	out := auditVerifyOutput{
+		Schema:  "remdeskrmm/audit_verify/v1",
+		File:    *file,
+		Valid:   err == nil,
+		Entries: entries,
+	}
+	if err != nil {
+		out.Error = err.Error()
+	}
+	code := writeJSON(stdout, stderr, out)
+	if err != nil {
+		return exitError
+	}
+	return code
 }
 
 func writeJSON(stdout, stderr io.Writer, value any) int {

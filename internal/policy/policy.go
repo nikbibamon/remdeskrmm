@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
@@ -36,6 +37,8 @@ type Thresholds struct {
 	MemoryUsedPctWarn *float64 `json:"memory_used_pct_warn,omitempty"`
 	DiskUsedPctWarn   *float64 `json:"disk_used_pct_warn,omitempty"`
 	DiskPath          string   `json:"disk_path,omitempty"`
+	RequiredProcesses []string `json:"required_processes,omitempty"`
+	RequiredPorts     []int    `json:"required_ports,omitempty"`
 }
 
 // Check is one deterministic threshold decision.
@@ -191,8 +194,34 @@ func Validate(cfg *Config) error {
 		}
 		configured = true
 	}
+	if len(cfg.Thresholds.RequiredProcesses) > 0 {
+		seen := make(map[string]struct{}, len(cfg.Thresholds.RequiredProcesses))
+		for _, name := range cfg.Thresholds.RequiredProcesses {
+			if name == "" || strings.TrimSpace(name) != name || len(name) > 64 || strings.ContainsAny(name, "\x00\r\n") {
+				return fmt.Errorf("invalid required process name %q", name)
+			}
+			if _, duplicate := seen[name]; duplicate {
+				return fmt.Errorf("duplicate required process %q", name)
+			}
+			seen[name] = struct{}{}
+		}
+		configured = true
+	}
+	if len(cfg.Thresholds.RequiredPorts) > 0 {
+		seen := make(map[int]struct{}, len(cfg.Thresholds.RequiredPorts))
+		for _, port := range cfg.Thresholds.RequiredPorts {
+			if port < 1 || port > 65535 {
+				return fmt.Errorf("required port %d is outside 1..65535", port)
+			}
+			if _, duplicate := seen[port]; duplicate {
+				return fmt.Errorf("duplicate required port %d", port)
+			}
+			seen[port] = struct{}{}
+		}
+		configured = true
+	}
 	if !configured {
-		return errors.New("policy has no thresholds configured")
+		return errors.New("policy has no checks configured")
 	}
 	if cfg.Thresholds.DiskPath == "" {
 		cfg.Thresholds.DiskPath = "/"
@@ -302,6 +331,27 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 		result.Checks = append(result.Checks, check)
 	}
 
+	for _, name := range cfg.Thresholds.RequiredProcesses {
+		check := Check{Name: "process:" + name, Threshold: 0}
+		if containsString(snap.Processes, name) {
+			check.Status = StatusOK
+		} else {
+			check.Status = StatusWarn
+			check.Detail = fmt.Sprintf("process %q is not running", name)
+		}
+		result.Checks = append(result.Checks, check)
+	}
+	for _, port := range cfg.Thresholds.RequiredPorts {
+		check := Check{Name: "port:" + strconv.Itoa(port), Threshold: 0}
+		if containsInt(snap.ListeningPorts, port) {
+			check.Status = StatusOK
+		} else {
+			check.Status = StatusWarn
+			check.Detail = fmt.Sprintf("port %d is not listening", port)
+		}
+		result.Checks = append(result.Checks, check)
+	}
+
 	hasWarn := false
 	for _, check := range result.Checks {
 		switch check.Status {
@@ -320,6 +370,24 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 
 func finiteNonNegative(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsInt(values []int, want int) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
 }
 
 func round2(value float64) float64 {

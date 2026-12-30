@@ -51,11 +51,12 @@ bin/remdeskrmm agent   --server https://rmm.example.com --node-id web-1 \
 |---|---|
 | `version` | Build metadata (`remdeskrmm/version/v1`) |
 | `inventory` | Hostname, OS, kernel, arch, CPU count, total memory (`remdeskrmm/inventory/v1`) |
-| `metrics` | Load averages, uptime, memory usage, disk usage (`remdeskrmm/metrics/v1`) |
-| `check` | Threshold checks as JSON (`remdeskrmm/check/v1`) plus exit code |
+| `metrics` | Load averages, uptime, memory/disk usage, process names, listening TCP ports (`remdeskrmm/metrics/v1`) |
+| `check` | Threshold and required-process/port checks as JSON (`remdeskrmm/check/v1`) plus exit code |
 | `run` | One JSON event per tick as JSONL (`remdeskrmm/event/v1`) |
 | `server` | Control-plane API over HTTP (prefer TLS or a TLS reverse proxy) |
 | `agent` | Outbound HTTPS heartbeat sender with bounded local queue |
+| `audit verify --file <path>` | Verify the control-plane hash-chained audit log (`remdeskrmm/audit_verify/v1`) |
 
 `check` exit codes:
 
@@ -77,14 +78,19 @@ exits.
     "load1_per_cpu_warn": 1.5,
     "memory_used_pct_warn": 85,
     "disk_used_pct_warn": 85,
-    "disk_path": "/"
+    "disk_path": "/",
+    "required_processes": ["nginx", "sshd"],
+    "required_ports": [443, 8080]
   }
 }
 ```
 
 A configured check is `warn` when its value is **at or above** the threshold. `disk_path`
-defaults to `/`. Duplicate keys, unknown fields, a wrong schema, non-positive thresholds, or
-percentages above 100 are rejected.
+defaults to `/`. `required_processes` checks process `comm` names visible under `/proc`;
+`required_ports` checks TCP LISTEN ports from `/proc/net/tcp` and `/proc/net/tcp6`. Missing
+processes or ports are `warn`, never silently healthy. Duplicate keys, unknown fields, a wrong
+schema, non-positive thresholds, percentages above 100, empty/whitespace process names,
+duplicate process/port entries, and ports outside `1..65535` are rejected.
 
 Overall status precedence: `unknown` outranks `warn`, and `warn` outranks `ok`. The
 `load1_per_cpu` value is rounded to two decimals before comparison; memory and disk percentages
@@ -92,10 +98,12 @@ are also reported rounded to two decimals.
 
 ## Fleet observation (server + agent)
 
-The control plane stores state in JSON under `--state-dir` (`state.json`, `metrics.jsonl`);
-no database or third-party Go module is required. Admin and node tokens must live in files
-with no group/other permissions (`0600` checker on startup and per send). Node tokens are
-stored only as SHA-256 hashes; the plaintext token is returned once on creation or rotation.
+The control plane stores state in JSON under `--state-dir` (`state.json`, `metrics.jsonl`,
+`audit.jsonl`); no database or third-party Go module is required. Admin and node tokens must
+live in files with no group/other permissions (`0600` checker on startup and per send). Node
+tokens are stored only as SHA-256 hashes; the plaintext token is returned once on creation or
+rotation. The audit file is opened append-only, verified before the server starts, and
+verified again by the audit endpoint/CLI; a tampered chain fails verification.
 
 ```bash
 # 1. Admin token and policy
@@ -129,6 +137,8 @@ API (admin bearer token unless marked node):
 | `POST /api/v1/heartbeat` | Node heartbeat (node bearer token, HTTPS) |
 | `GET /api/v1/alerts?status=firing\|resolved&node_id=...` | List threshold alerts |
 | `POST /api/v1/alerts/{id}/ack` | Acknowledge a firing alert (`{\"actor\":\"...\"}`) |
+| `GET /api/v1/audit?limit=N` | Recent hash-chained audit entries (default 100, max 1000) |
+| `GET /api/v1/audit/verify` | Verify sequence, previous-link and entry hashes; reports `valid`/`error` |
 
 Behaviour:
 - The agent requires an `https://` server URL, verifies certificates, and supports `-ca-file`
@@ -138,7 +148,13 @@ Behaviour:
 - Server evaluates the policy file on each heartbeat and records alert transitions
   (`firing` → `resolved`) with timestamp, value, threshold and detail; `unknown` is an alert,
   not a healthy state.
+- Process names and TCP listening ports are collected by the agent and sent with heartbeats;
+  required-process/port policy checks are evaluated by the server like threshold checks.
 - Inventory changes are computed field-by-field against the previous snapshot.
+- Audit log records node create/rotate/revoke, alert firing/resolved transitions and acks as
+  JSONL with `seq`, `prev_hash` and `hash`; `audit verify` / `GET /api/v1/audit/verify` detects
+  edits or reordering. It is a local hash chain, not an external anchor: a host administrator
+  who rewrites the whole file can forge a new consistent chain until checkpoints are anchored.
 - Current limits: single-tenant control plane, no RBAC/SSO, no PostgreSQL/scale benchmark, no
   shell/remote execution, no patch/RDP/file-manager. JSON state is for the observation prototype,
   not a multi-tenant production store.
@@ -150,7 +166,8 @@ Behaviour:
 - Sources by command:
   - `inventory`: hostname, `os-release` (`/etc/os-release` by default),
     `/proc/sys/kernel/osrelease`, `/proc/meminfo`;
-  - `metrics`: `/proc/loadavg`, `/proc/uptime`, `/proc/meminfo`, and `statfs` for `disk_path`;
+  - `metrics`: `/proc/loadavg`, `/proc/uptime`, `/proc/meminfo`, `/proc/*/comm`, `/proc/net/tcp`,
+    `/proc/net/tcp6`, and `statfs` for `disk_path`;
   - `check`: policy JSON file plus the same `/proc` and `statfs` sources;
   - `run`: same sources as `check`, emitted as JSONL events;
   - `agent`: same local sources, sent as HTTPS heartbeats to the configured control plane.
@@ -174,6 +191,7 @@ internal/metrics/     local metrics collection
 internal/policy/      threshold config and evaluation
 internal/monitor/     periodic JSONL event loop
 internal/controlplane/ fleet API, node tokens, alerts, inventory diffs
+internal/auditlog/    hash-chained JSONL audit log and verifier
 internal/agent/       HTTPS heartbeat sender and bounded queue
 internal/protocol/    versioned heartbeat wire types
 internal/secretfile/  0600 token-file reader
@@ -186,7 +204,9 @@ testdata/             synthetic /proc and os-release fixtures
 
 See [SECURITY.md](SECURITY.md). Local commands have no listener, outbound transport or command
 execution surface. `server` listens only on `-addr` (default loopback), and `agent` requires
-HTTPS with certificate verification. There is still no shell or remote execution surface.
+HTTPS with certificate verification. The audit hash chain is local-only and will need external
+checkpoint anchoring before claiming tamper-proof storage. There is still no shell or remote
+execution surface.
 
 ## License
 

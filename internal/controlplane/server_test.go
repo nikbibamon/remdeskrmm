@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nikbibamon/remdeskrmm/internal/auditlog"
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 	"github.com/nikbibamon/remdeskrmm/internal/protocol"
@@ -375,6 +376,79 @@ func TestMetricHistoryAndTwoNodes(t *testing.T) {
 	}
 	if err := json.Unmarshal(raw, &history); err != nil || history.NodeID != "web-1" || history.Count != 1 || len(history.Metrics) != 1 || history.Metrics[0].Metrics.MemoryUsedPct == nil || *history.Metrics[0].Metrics.MemoryUsedPct != 20 {
 		t.Fatalf("metrics history parse: err=%v body=%s", err, raw)
+	}
+}
+
+func TestAuditChainAndTamperDetection(t *testing.T) {
+	e := newTestEnv(t)
+	token := createNode(t, e, "web-1")
+	if status, raw := e.request(t, http.MethodPost, "/api/v1/heartbeat", token, heartbeat("web-1", e.now, f64(80), f64(10), f64(0.1), "k1")); status != http.StatusAccepted {
+		t.Fatalf("heartbeat status=%d body=%s", status, raw)
+	}
+	status, raw := e.request(t, http.MethodGet, "/api/v1/alerts?status=firing", e.admin, nil)
+	if status != http.StatusOK {
+		t.Fatalf("alerts status=%d body=%s", status, raw)
+	}
+	var alerts struct {
+		Alerts []Alert `json:"alerts"`
+	}
+	if err := json.Unmarshal(raw, &alerts); err != nil || len(alerts.Alerts) != 1 {
+		t.Fatalf("alerts parse: err=%v body=%s", err, raw)
+	}
+	if status, raw := e.request(t, http.MethodPost, "/api/v1/alerts/"+alerts.Alerts[0].ID+"/ack", e.admin, map[string]string{"actor": "alice"}); status != http.StatusOK {
+		t.Fatalf("ack status=%d body=%s", status, raw)
+	}
+	status, raw = e.request(t, http.MethodGet, "/api/v1/audit?limit=50", e.admin, nil)
+	if status != http.StatusOK {
+		t.Fatalf("audit list status=%d body=%s", status, raw)
+	}
+	var listed struct {
+		Count   int              `json:"count"`
+		Entries []auditlog.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &listed); err != nil || listed.Count < 3 {
+		t.Fatalf("audit list parse: err=%v body=%s", err, raw)
+	}
+	actions := map[string]bool{}
+	for _, entry := range listed.Entries {
+		actions[entry.Action] = true
+	}
+	for _, want := range []string{"node.create", "alert.firing", "alert.ack"} {
+		if !actions[want] {
+			t.Errorf("audit entries missing action %q: %+v", want, listed.Entries)
+		}
+	}
+	status, raw = e.request(t, http.MethodGet, "/api/v1/audit/verify", e.admin, nil)
+	if status != http.StatusOK {
+		t.Fatalf("audit verify status=%d body=%s", status, raw)
+	}
+	var verify struct {
+		Valid   bool   `json:"valid"`
+		Entries int    `json:"entries"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &verify); err != nil || !verify.Valid || verify.Entries < 3 {
+		t.Fatalf("audit verify parse: err=%v body=%s", err, raw)
+	}
+
+	auditFile := filepath.Join(e.state, "audit.jsonl")
+	rawFile, err := os.ReadFile(auditFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(rawFile), `"action":"alert.ack"`, `"action":"alert.xck"`, 1)
+	if tampered == string(rawFile) {
+		t.Fatal("tamper replacement did not match")
+	}
+	if err := os.WriteFile(auditFile, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, raw = e.request(t, http.MethodGet, "/api/v1/audit/verify", e.admin, nil)
+	if status != http.StatusOK {
+		t.Fatalf("audit verify after tamper status=%d body=%s", status, raw)
+	}
+	if err := json.Unmarshal(raw, &verify); err != nil || verify.Valid || !strings.Contains(verify.Error, "hash mismatch") {
+		t.Fatalf("tampered verify parse: err=%v body=%s", err, raw)
 	}
 }
 
