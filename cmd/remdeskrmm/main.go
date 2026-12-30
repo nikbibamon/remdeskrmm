@@ -10,12 +10,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
 	"time"
 
+	"github.com/nikbibamon/remdeskrmm/internal/agent"
+	"github.com/nikbibamon/remdeskrmm/internal/controlplane"
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 	"github.com/nikbibamon/remdeskrmm/internal/monitor"
@@ -37,7 +40,7 @@ const (
 )
 
 var (
-	version = "v0.1.0-dev"
+	version = "v0.2.0-dev"
 	commit  = "unknown"
 )
 
@@ -61,6 +64,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdCheck(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "server":
+		return cmdServer(args[1:], stdout, stderr)
+	case "agent":
+		return cmdAgent(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return exitOK
@@ -80,8 +87,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  metrics    Print a local metrics snapshot as JSON")
 	fmt.Fprintln(w, "  check      Evaluate thresholds from a policy file")
 	fmt.Fprintln(w, "  run        Periodically emit metrics and check events as JSONL")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "No network connections are opened and no commands are executed.")
+	fmt.Fprintln(w, "  server     Run the fleet control plane (HTTPS/HTTP API)")
+	fmt.Fprintln(w, "  agent      Send HTTPS heartbeats with a bounded local queue")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Local commands open no network connections and execute no commands.")
 }
 
 type versionOutput struct {
@@ -243,6 +252,136 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	if err := m.Run(ctx, *interval, stdout); err != nil {
 		fmt.Fprintln(stderr, "run:", err)
+		return exitError
+	}
+	return exitOK
+}
+
+func cmdServer(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("server", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	addr := fs.String("addr", "127.0.0.1:8091", "listen address")
+	stateDir := fs.String("state-dir", "var/controlplane", "directory for state.json and metrics.jsonl")
+	adminTokenFile := fs.String("admin-token-file", "", "path to admin bearer token file (0600, required)")
+	policyPath := fs.String("policy", "", "path to threshold JSON policy (required)")
+	tlsCert := fs.String("tls-cert", "", "TLS certificate file (optional; requires -tls-key)")
+	tlsKey := fs.String("tls-key", "", "TLS private key file (optional; requires -tls-cert)")
+	offlineAfter := fs.Duration("offline-after", 90*time.Second, "mark node offline after this duration without heartbeat")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitError
+	}
+	if *adminTokenFile == "" || *policyPath == "" {
+		fmt.Fprintln(stderr, "server: --admin-token-file and --policy are required")
+		return exitError
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		fmt.Fprintln(stderr, "server: --tls-cert and --tls-key must be provided together")
+		return exitError
+	}
+	srv, err := controlplane.New(controlplane.Config{
+		AdminTokenFile: *adminTokenFile,
+		PolicyPath:     *policyPath,
+		StateDir:       *stateDir,
+		OfflineAfter:   *offlineAfter,
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "server:", err)
+		return exitError
+	}
+	defer srv.Close()
+	httpServer := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errCh := make(chan error, 1)
+	go func() {
+		if *tlsCert != "" {
+			errCh <- httpServer.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			errCh <- httpServer.ListenAndServe()
+		}
+	}()
+	fmt.Fprintf(stdout, "remdeskrmm server listening on %s (tls=%t)\n", *addr, *tlsCert != "")
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+		return exitOK
+	case err := <-errCh:
+		if err != nil && err != http.ErrServerClosed {
+			fmt.Fprintln(stderr, "server:", err)
+			return exitError
+		}
+		return exitOK
+	}
+}
+
+func cmdAgent(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	serverURL := fs.String("server", "", "control plane base URL (https required)")
+	nodeID := fs.String("node-id", "", "node id (required)")
+	tokenFile := fs.String("token-file", "", "node bearer token file (0600, required)")
+	caFile := fs.String("ca-file", "", "optional PEM CA bundle for control plane TLS")
+	queueFile := fs.String("queue-file", "var/agent-queue.jsonl", "bounded local queue file")
+	maxQueue := fs.Int("max-queue", 100, "maximum queued heartbeats")
+	interval := fs.Duration("interval", 30*time.Second, "heartbeat interval")
+	once := fs.Bool("once", false, "send one heartbeat and exit")
+	procDir := fs.String("proc-dir", defaultProcDir, "path to the proc filesystem")
+	osReleasePath := fs.String("os-release", defaultOSRelease, "path to os-release")
+	diskPath := fs.String("disk-path", defaultDiskPath, "filesystem path to measure")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitError
+	}
+	if *serverURL == "" || *nodeID == "" || *tokenFile == "" {
+		fmt.Fprintln(stderr, "agent: --server, --node-id and --token-file are required")
+		return exitError
+	}
+	if !*once && *interval <= 0 {
+		fmt.Fprintf(stderr, "agent: --interval must be positive, got %s\n", *interval)
+		return exitError
+	}
+	a, err := agent.New(agent.Config{
+		ServerURL: *serverURL,
+		NodeID:    *nodeID,
+		TokenFile: *tokenFile,
+		CAFile:    *caFile,
+		QueueFile: *queueFile,
+		MaxQueue:  *maxQueue,
+		Collect: func() (inventory.Inventory, metrics.Snapshot) {
+			return inventory.Collect(*procDir, *osReleasePath), metrics.Collect(*procDir, *diskPath)
+		},
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "agent:", err)
+		return exitError
+	}
+	if *once {
+		if err := a.RunOnce(context.Background()); err != nil {
+			fmt.Fprintln(stderr, "agent:", err)
+			return exitError
+		}
+		return exitOK
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := a.Run(ctx, *interval, func(err error) {
+		fmt.Fprintln(stderr, "agent:", err)
+	}); err != nil {
+		fmt.Fprintln(stderr, "agent:", err)
 		return exitError
 	}
 	return exitOK

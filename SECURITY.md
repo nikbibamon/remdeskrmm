@@ -15,20 +15,27 @@ Please include the affected version/commit, reproduction steps, and the expected
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (v0) | Yes, current prototype |
+| `0.2.x` (observation prototype) | Yes, current branch |
+| `0.1.x` (v0) | Local monitoring commands only |
 
 ## Current scope and posture
 
-v0.1 is a local Linux monitoring agent:
+The observation prototype contains:
 
-- No listening sockets, no outbound network transport, no cloud tunnel.
-- No shell execution or remote command execution.
-- Reads `/proc` and filesystem statistics for the configured disk path.
-- Requires only normal local process privileges; running as root is not required.
-- Unavailable metrics stay `null` and are reported in `errors`; they are never treated as zero
-  or as a healthy value.
+- Local commands (`version`, `inventory`, `metrics`, `check`, `run`): no listening socket,
+  no outbound network transport, no shell execution, reads `/proc` and `statfs`.
+- `server`: single-tenant control-plane API; default listen address is `127.0.0.1:8091`.
+  Native TLS is enabled with `-tls-cert`/`-tls-key`; otherwise put it behind a TLS reverse
+  proxy. Admin and node tokens are read from files that must be `0600` (no group/other bits).
+  Node tokens are stored only as SHA-256 hashes; plaintext is returned once on create/rotate.
+- `agent`: requires an `https://` control-plane URL and verifies certificates (optional
+  `-ca-file` for a private CA; no insecure-skip switch). On failure it stores heartbeats in a
+  bounded local queue (default 100, oldest dropped).
+- Server evaluates thresholds on heartbeat; `unknown` is recorded as an alert, never as healthy.
+- No shell execution, no remote command execution, no file manager or remote desktop.
 
-The v0 repository does not yet implement fleet management, remote remediation, or an audit
-ledger. Future phases must add node identity, token rotation/revocation, TLS verification,
-default-deny policies, local STOP priority, and independent audit checkpoint anchoring before
-those surfaces are enabled.
+Current limitations: single-tenant JSON state (not a multi-tenant production store), no
+RBAC/SSO, no PostgreSQL/scale benchmark, no history retention/compaction, and no independent
+external audit anchor yet. Remote remediation and AI-agent actions remain future phases and
+must add default-deny policies, explicit approvals, local STOP priority, replay protection and
+independent audit checkpoints before being enabled.

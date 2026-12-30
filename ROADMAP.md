@@ -14,16 +14,20 @@ the matching evidence exists in this repository.
 - Go standard library only; static Linux amd64/arm64 builds; no network, no shell
 - Tests with synthetic `/proc` fixtures, malformed input, missing data, boundary thresholds
 
-## v1 — fleet control plane
+## v1 — fleet observation (control-plane core implemented in the feature branch)
 
-- Agent identity per host; registration, rotation, and revocation of tokens
+Implemented in the observation prototype:
+- Agent identity per host; registration, rotation and revocation of tokens
 - Outbound HTTPS heartbeat with certificate verification; no inbound ports on the host
-- Go control plane storing latest node state and threshold alerts
+- Go control plane storing latest node state, metric history, threshold alerts with ack and
+  inventory diffs (JSON state, single-tenant)
 - Offline/online status with explicit last-seen timestamps
 - Bounded local queue when the network is unavailable
 
-Evidence required before advertising any of this: integration tests, a two-node fleet scenario,
-and documented token lifecycle.
+Still required before claiming fleet scale/production: PostgreSQL-backed state, RBAC/SSO,
+multi-tenant isolation, 100+ node load benchmark, retention/compaction of metric history.
+Evidence available: unit/integration tests for heartbeat auth, token rotation/revocation,
+TLS failure/success, bounded queue, alerts/ack and a two-node scenario (see tests).
 
 ## v2 — alerts and tvijo.com integration
 

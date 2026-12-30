@@ -1,5 +1,5 @@
 BINARY := bin/remdeskrmm
-VERSION ?= v0.1.0
+VERSION ?= v0.2.0-dev
 COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 GOFLAGS := -trimpath -buildvcs=false
