@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
@@ -46,7 +47,7 @@ func New(cfg *policy.Config, collect Collector, now func() time.Time, cpuCount i
 
 // Tick collects one snapshot and returns the corresponding event.
 func (m *Monitor) Tick() Event {
-	snapshot := m.collect()
+	snapshot := sanitizeSnapshot(m.collect())
 	result := policy.Evaluate(m.cfg, snapshot, m.cpuCount)
 	return Event{
 		Schema:  EventSchema,
@@ -56,6 +57,31 @@ func (m *Monitor) Tick() Event {
 		Metrics: snapshot,
 		Checks:  result.Checks,
 	}
+}
+
+// sanitizeSnapshot guarantees that a custom Collector cannot inject NaN, Inf
+// or negative values that would break JSON encoding. Invalid values become nil
+// and are reported in Errors, matching metrics.Collect's contract.
+func sanitizeSnapshot(snapshot metrics.Snapshot) metrics.Snapshot {
+	snapshot.Load1 = sanitizeValue(snapshot.Load1, "load1", 0, false, &snapshot.Errors)
+	snapshot.Load5 = sanitizeValue(snapshot.Load5, "load5", 0, false, &snapshot.Errors)
+	snapshot.Load15 = sanitizeValue(snapshot.Load15, "load15", 0, false, &snapshot.Errors)
+	snapshot.UptimeSeconds = sanitizeValue(snapshot.UptimeSeconds, "uptime_seconds", 0, false, &snapshot.Errors)
+	snapshot.MemoryUsedPct = sanitizeValue(snapshot.MemoryUsedPct, "memory_used_pct", 100, true, &snapshot.Errors)
+	snapshot.DiskUsedPct = sanitizeValue(snapshot.DiskUsedPct, "disk_used_pct", 100, true, &snapshot.Errors)
+	return snapshot
+}
+
+func sanitizeValue(value *float64, name string, max float64, clampMax bool, errs *[]string) *float64 {
+	if value == nil {
+		return nil
+	}
+	v := *value
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || (clampMax && v > max) {
+		*errs = append(*errs, name+": invalid value")
+		return nil
+	}
+	return value
 }
 
 // Run emits one tick immediately and then one per interval until ctx is

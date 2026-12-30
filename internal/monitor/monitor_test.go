@@ -1,9 +1,12 @@
 package monitor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +71,79 @@ func TestTickUnknown(t *testing.T) {
 	}
 }
 
+func TestTickLargeLoadIsUnknownAndSerializable(t *testing.T) {
+	cfg := &policy.Config{
+		Schema: policy.Schema,
+		Thresholds: policy.Thresholds{
+			Load1PerCPUWarn: f64(1),
+			DiskPath:        "/",
+		},
+	}
+	if err := policy.Validate(cfg); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	m := New(cfg, func() metrics.Snapshot {
+		return metrics.Snapshot{Load1: f64(1e308)}
+	}, fixedNow, 1)
+	event := m.Tick()
+	if event.Status != policy.StatusUnknown {
+		t.Fatalf("status = %q, want unknown", event.Status)
+	}
+	if event.Checks[0].Value != nil || event.Checks[0].Detail == "" {
+		t.Fatalf("check = %+v, want nil value and detail", event.Checks[0])
+	}
+	raw, err := json.Marshal(event)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("event JSON invalid: err=%v raw=%s", err, raw)
+	}
+}
+
+func TestTickSanitizesNonFiniteSnapshot(t *testing.T) {
+	cfg := allThresholdsForMonitor(t)
+	m := New(cfg, func() metrics.Snapshot {
+		return metrics.Snapshot{
+			Load1:         f64(math.NaN()),
+			Load5:         f64(math.Inf(1)),
+			UptimeSeconds: f64(-1),
+			MemoryUsedPct: f64(math.NaN()),
+			DiskUsedPct:   f64(101),
+			DiskPath:      "/",
+		}
+	}, fixedNow, 1)
+	event := m.Tick()
+	if event.Status != policy.StatusUnknown {
+		t.Fatalf("status = %q, want unknown", event.Status)
+	}
+	if event.Metrics.Load1 != nil || event.Metrics.Load5 != nil || event.Metrics.UptimeSeconds != nil ||
+		event.Metrics.MemoryUsedPct != nil || event.Metrics.DiskUsedPct != nil {
+		t.Fatalf("invalid metrics were not sanitized: %+v", event.Metrics)
+	}
+	if len(event.Metrics.Errors) == 0 {
+		t.Fatal("sanitizer did not record errors")
+	}
+	raw, err := json.Marshal(event)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("event JSON invalid: err=%v raw=%s", err, raw)
+	}
+}
+
+func allThresholdsForMonitor(t *testing.T) *policy.Config {
+	t.Helper()
+	cfg := &policy.Config{
+		Schema: policy.Schema,
+		Thresholds: policy.Thresholds{
+			Load1PerCPUWarn:   f64(1),
+			MemoryUsedPctWarn: f64(80),
+			DiskUsedPctWarn:   f64(90),
+			DiskPath:          "/",
+		},
+	}
+	if err := policy.Validate(cfg); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	return cfg
+}
+
 func TestRunEmitsJSONLines(t *testing.T) {
 	cfg := memoryConfig(t, 80)
 	m := New(cfg, func() metrics.Snapshot {
@@ -91,6 +167,54 @@ func TestRunEmitsJSONLines(t *testing.T) {
 		if event.Schema != EventSchema || event.Status != policy.StatusOK {
 			t.Fatalf("line %d event = %+v", i, event)
 		}
+	}
+}
+
+func TestRunContinuesAfterUnknownTick(t *testing.T) {
+	cfg := memoryConfig(t, 80)
+	calls := 0
+	m := New(cfg, func() metrics.Snapshot {
+		calls++
+		if calls == 1 {
+			return metrics.Snapshot{}
+		}
+		return metrics.Snapshot{MemoryUsedPct: f64(85)}
+	}, fixedNow, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		err := m.Run(ctx, time.Millisecond, pw)
+		_ = pw.Close()
+		errCh <- err
+	}()
+	scanner := bufio.NewScanner(pr)
+	var events []Event
+	for scanner.Scan() {
+		var event Event
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			t.Fatalf("invalid event JSON: %v (%q)", err, scanner.Text())
+		}
+		events = append(events, event)
+		if len(events) == 2 {
+			cancel()
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scanner: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(events) < 2 {
+		t.Fatalf("events = %d, want at least 2", len(events))
+	}
+	if events[0].Status != policy.StatusUnknown {
+		t.Fatalf("first status = %q, want unknown", events[0].Status)
+	}
+	if events[1].Status != policy.StatusWarn {
+		t.Fatalf("second status = %q, want warn", events[1].Status)
 	}
 }
 

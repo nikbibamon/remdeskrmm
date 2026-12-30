@@ -6,6 +6,7 @@ package procfs
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +28,9 @@ func ReadLoadavg(path string) (load1, load5, load15 float64, err error) {
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("loadavg field %d: %w", i+1, err)
 		}
+		if math.IsNaN(vals[i]) || math.IsInf(vals[i], 0) || vals[i] < 0 {
+			return 0, 0, 0, fmt.Errorf("loadavg field %d is not a finite non-negative number", i+1)
+		}
 	}
 	return vals[0], vals[1], vals[2], nil
 }
@@ -44,6 +48,9 @@ func ReadUptime(path string) (float64, error) {
 	seconds, err := strconv.ParseFloat(fields[0], 64)
 	if err != nil {
 		return 0, fmt.Errorf("uptime field: %w", err)
+	}
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
+		return 0, fmt.Errorf("uptime field is not a finite non-negative number")
 	}
 	return seconds, nil
 }
@@ -75,7 +82,17 @@ func ReadMeminfo(path string) (map[string]uint64, error) {
 		if err != nil {
 			return nil, fmt.Errorf("meminfo line %d: %w", lineNo, err)
 		}
-		if len(fields) >= 3 && fields[2] == "kB" {
+		hasUnit := len(fields) >= 3
+		if hasUnit && fields[2] != "kB" {
+			return nil, fmt.Errorf("meminfo line %d: unsupported unit %q", lineNo, fields[2])
+		}
+		if (key == "MemTotal" || key == "MemAvailable") && !hasUnit {
+			return nil, fmt.Errorf("meminfo line %d: %s requires kB unit", lineNo, key)
+		}
+		if hasUnit {
+			if value > math.MaxUint64/1024 {
+				return nil, fmt.Errorf("meminfo line %d: %s overflows bytes", lineNo, key)
+			}
 			value *= 1024
 		}
 		values[key] = value

@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 )
@@ -62,6 +63,9 @@ func Load(path string) (*Config, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var cfg Config
+	if err := rejectDuplicateKeys(raw); err != nil {
+		return nil, fmt.Errorf("parse policy: %w", err)
+	}
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse policy: %w", err)
 	}
@@ -72,6 +76,81 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// rejectDuplicateKeys walks the raw JSON tokens before decoding. encoding/json
+// silently keeps the last duplicate field, which could disable a configured
+// threshold or replace it with null.
+func rejectDuplicateKeys(raw []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := scanValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+func scanValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		var keys []string
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return errors.New("object key is not a string")
+			}
+			for _, existing := range keys {
+				if strings.EqualFold(existing, key) {
+					return fmt.Errorf("duplicate key %q", key)
+				}
+			}
+			keys = append(keys, key)
+			if err := scanValue(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if closing != json.Delim('}') {
+			return errors.New("expected closing object")
+		}
+		return nil
+	case '[':
+		for decoder.More() {
+			if err := scanValue(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		if closing != json.Delim(']') {
+			return errors.New("expected closing array")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected delimiter %q", delimiter)
+	}
 }
 
 func ensureEOF(decoder *json.Decoder) error {
@@ -161,12 +240,18 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 			check.Status = StatusUnknown
 			check.Detail = "cpu count unavailable"
 		default:
-			value := round2(*snap.Load1 / float64(cpuCount))
-			check.Value = &value
-			if value >= threshold {
-				check.Status = StatusWarn
+			raw := *snap.Load1 / float64(cpuCount)
+			if !finiteNonNegative(raw) || raw > math.MaxFloat64/100 {
+				check.Status = StatusUnknown
+				check.Detail = "load1 value out of range"
 			} else {
-				check.Status = StatusOK
+				value := round2(raw)
+				check.Value = &value
+				if value >= threshold {
+					check.Status = StatusWarn
+				} else {
+					check.Status = StatusOK
+				}
 			}
 		}
 		result.Checks = append(result.Checks, check)
@@ -174,10 +259,14 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 	if cfg.Thresholds.MemoryUsedPctWarn != nil {
 		threshold := *cfg.Thresholds.MemoryUsedPctWarn
 		check := Check{Name: "memory_used_pct", Threshold: threshold}
-		if snap.MemoryUsedPct == nil {
+		switch {
+		case snap.MemoryUsedPct == nil:
 			check.Status = StatusUnknown
 			check.Detail = "memory_used_pct metric unavailable"
-		} else {
+		case !finiteNonNegative(*snap.MemoryUsedPct):
+			check.Status = StatusUnknown
+			check.Detail = "memory_used_pct value is not finite and non-negative"
+		default:
 			value := *snap.MemoryUsedPct
 			check.Value = &value
 			if value >= threshold {
@@ -195,6 +284,9 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 		case snap.DiskUsedPct == nil:
 			check.Status = StatusUnknown
 			check.Detail = "disk_used_pct metric unavailable"
+		case !finiteNonNegative(*snap.DiskUsedPct):
+			check.Status = StatusUnknown
+			check.Detail = "disk_used_pct value is not finite and non-negative"
 		case snap.DiskPath != cfg.Thresholds.DiskPath:
 			check.Status = StatusUnknown
 			check.Detail = fmt.Sprintf("disk metric path %q does not match policy %q", snap.DiskPath, cfg.Thresholds.DiskPath)
@@ -224,6 +316,10 @@ func Evaluate(cfg *Config, snap metrics.Snapshot, cpuCount int) Result {
 		result.Status = StatusWarn
 	}
 	return result
+}
+
+func finiteNonNegative(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
 }
 
 func round2(value float64) float64 {
