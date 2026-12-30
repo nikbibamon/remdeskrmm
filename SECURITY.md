@@ -27,8 +27,13 @@ The observation prototype contains:
   `/proc/net/tcp`, `/proc/net/tcp6`) and `statfs`.
 - `server`: single-tenant control-plane API; default listen address is `127.0.0.1:8091`.
   Native TLS is enabled with `-tls-cert`/`-tls-key`; otherwise put it behind a TLS reverse
-  proxy. Admin and node tokens are read from files that must be `0600` (no group/other bits).
-  Node tokens are stored only as SHA-256 hashes; plaintext is returned once on create/rotate.
+  proxy. Admin, optional read-only (`-read-token-file`) and node tokens are read from files
+  that must be `0600` (no group/other bits). The read token must differ from admin and can only
+  call GET routes and the read-only MCP endpoint. Node tokens are stored only as SHA-256
+  hashes; plaintext is returned once on create/rotate.
+- `POST /mcp`: read-only MCP JSON-RPC endpoint (protocol 2024-11-05) exposing fleet list,
+  node detail, alerts, metric history, audit list and audit verify tools. No write, shell or
+  remote-execution tool exists. Responses are JSON, not SSE.
 - `agent`: requires an `https://` control-plane URL and verifies certificates (optional
   `-ca-file` for a private CA; no insecure-skip switch). On failure it stores heartbeats in a
   bounded local queue (default 100, oldest dropped).
@@ -40,8 +45,9 @@ The observation prototype contains:
   file; external checkpoint anchoring is still required.
 - No shell execution, no remote command execution, no file manager or remote desktop.
 
-Current limitations: single-tenant JSON state (not a multi-tenant production store), no
-RBAC/SSO, no PostgreSQL/scale benchmark, no history retention/compaction, and no independent
-external audit anchor yet. Remote remediation and AI-agent actions remain future phases and
-must add default-deny policies, explicit approvals, local STOP priority, replay protection and
-independent audit checkpoints before being enabled.
+Current limitations: single-tenant JSON state (not a multi-tenant production store), only
+static admin/read token roles (no per-user accounts/SSO), no PostgreSQL/scale benchmark, no
+history retention/compaction, and no independent external audit anchor yet. MCP is read-only;
+remote remediation and AI-agent mutating actions remain future phases and must add default-deny
+policies, explicit approvals, local STOP priority, replay protection and independent audit
+checkpoints before being enabled.

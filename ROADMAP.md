@@ -24,6 +24,8 @@ Implemented in the observation prototype:
 - Process-name and TCP listening-port visibility; required-process/port policies
 - Hash-chained audit log (`audit.jsonl`) for node lifecycle, alert transitions and acks with
   verify API/CLI; local chain only, no external anchor yet
+- Optional read-only bearer token for GET routes; admin-only mutations
+- Read-only MCP endpoint (`POST /mcp`, tools list/get/alerts/history/audit) for AI clients
 - Offline/online status with explicit last-seen timestamps
 - Bounded local queue when the network is unavailable
 
@@ -46,7 +48,8 @@ a two-node scenario (see tests).
 
 - Default-deny operation policy, explicit operator approvals, local STOP priority
 - Remote execution only through reviewed `remdesk` policy and audit primitives
-- AI-agent session monitoring and bounded approvals
+- AI-agent session monitoring and bounded approvals (read-only fleet MCP exists in the
+  observation prototype; mutating MCP tools are not implemented)
 - Mobile approvals and PWA surfaces
 
 Evidence required before advertising: threat model, security review, default-deny tests, and

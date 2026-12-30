@@ -267,6 +267,7 @@ func cmdServer(args []string, stdout, stderr io.Writer) int {
 	addr := fs.String("addr", "127.0.0.1:8091", "listen address")
 	stateDir := fs.String("state-dir", "var/controlplane", "directory for state.json and metrics.jsonl")
 	adminTokenFile := fs.String("admin-token-file", "", "path to admin bearer token file (0600, required)")
+	readTokenFile := fs.String("read-token-file", "", "optional path to read-only bearer token file (0600)")
 	policyPath := fs.String("policy", "", "path to threshold JSON policy (required)")
 	tlsCert := fs.String("tls-cert", "", "TLS certificate file (optional; requires -tls-key)")
 	tlsKey := fs.String("tls-key", "", "TLS private key file (optional; requires -tls-cert)")
@@ -287,6 +288,7 @@ func cmdServer(args []string, stdout, stderr io.Writer) int {
 	}
 	srv, err := controlplane.New(controlplane.Config{
 		AdminTokenFile: *adminTokenFile,
+		ReadTokenFile:  *readTokenFile,
 		PolicyPath:     *policyPath,
 		StateDir:       *stateDir,
 		OfflineAfter:   *offlineAfter,

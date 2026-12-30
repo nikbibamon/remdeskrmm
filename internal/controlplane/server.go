@@ -21,7 +21,6 @@ import (
 
 	"github.com/nikbibamon/remdeskrmm/internal/auditlog"
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
-	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 	"github.com/nikbibamon/remdeskrmm/internal/policy"
 	"github.com/nikbibamon/remdeskrmm/internal/protocol"
 	"github.com/nikbibamon/remdeskrmm/internal/secretfile"
@@ -37,6 +36,7 @@ var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // Config configures a control-plane server.
 type Config struct {
 	AdminTokenFile string
+	ReadTokenFile  string
 	PolicyPath     string
 	StateDir       string
 	AuditFile      string
@@ -47,6 +47,7 @@ type Config struct {
 // Server holds the in-memory fleet state and persists it as JSON on disk.
 type Server struct {
 	adminToken   string
+	readToken    string
 	policyCfg    *policy.Config
 	stateDir     string
 	auditPath    string
@@ -73,6 +74,16 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	readToken := ""
+	if strings.TrimSpace(cfg.ReadTokenFile) != "" {
+		readToken, err = secretfile.Read(cfg.ReadTokenFile)
+		if err != nil {
+			return nil, err
+		}
+		if subtle.ConstantTimeCompare([]byte(readToken), []byte(adminToken)) == 1 {
+			return nil, errors.New("read token must differ from admin token")
+		}
+	}
 	policyCfg, err := policy.Load(cfg.PolicyPath)
 	if err != nil {
 		return nil, err
@@ -90,6 +101,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		adminToken:   adminToken,
+		readToken:    readToken,
 		policyCfg:    policyCfg,
 		stateDir:     cfg.StateDir,
 		offlineAfter: offlineAfter,
@@ -148,16 +160,17 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("POST /api/v1/nodes", s.requireAdmin(s.handleCreateNode))
-	mux.HandleFunc("GET /api/v1/nodes", s.requireAdmin(s.handleListNodes))
-	mux.HandleFunc("GET /api/v1/nodes/{id}", s.requireAdmin(s.handleGetNode))
-	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", s.requireAdmin(s.handleNodeMetrics))
+	mux.HandleFunc("GET /api/v1/nodes", s.requireRead(s.handleListNodes))
+	mux.HandleFunc("GET /api/v1/nodes/{id}", s.requireRead(s.handleGetNode))
+	mux.HandleFunc("GET /api/v1/nodes/{id}/metrics", s.requireRead(s.handleNodeMetrics))
 	mux.HandleFunc("POST /api/v1/nodes/{id}/rotate-token", s.requireAdmin(s.handleRotateToken))
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}/token", s.requireAdmin(s.handleRevokeToken))
 	mux.HandleFunc("POST /api/v1/heartbeat", s.requireNode(s.handleHeartbeat))
-	mux.HandleFunc("GET /api/v1/alerts", s.requireAdmin(s.handleListAlerts))
+	mux.HandleFunc("GET /api/v1/alerts", s.requireRead(s.handleListAlerts))
 	mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requireAdmin(s.handleAckAlert))
-	mux.HandleFunc("GET /api/v1/audit", s.requireAdmin(s.handleListAudit))
-	mux.HandleFunc("GET /api/v1/audit/verify", s.requireAdmin(s.handleVerifyAudit))
+	mux.HandleFunc("GET /api/v1/audit", s.requireRead(s.handleListAudit))
+	mux.HandleFunc("GET /api/v1/audit/verify", s.requireRead(s.handleVerifyAudit))
+	mux.HandleFunc("POST /mcp", s.requireRead(s.handleMCP))
 	return mux
 }
 
@@ -166,6 +179,23 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 		token, ok := bearerToken(r)
 		if !ok || subtle.ConstantTimeCompare([]byte(token), []byte(s.adminToken)) != 1 {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "admin bearer token required")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) requireRead(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token, ok := bearerToken(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "admin or read bearer token required")
+			return
+		}
+		adminOK := subtle.ConstantTimeCompare([]byte(token), []byte(s.adminToken)) == 1
+		readOK := s.readToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.readToken)) == 1
+		if !adminOK && !readOK {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "admin or read bearer token required")
 			return
 		}
 		next(w, r)
@@ -351,36 +381,10 @@ func (s *Server) handleNodeMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "node_not_found", "node not found")
 		return
 	}
-	raw, err := os.ReadFile(s.historyPath())
+	entries, err := s.readNodeHistory(id, limit)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			writeError(w, http.StatusInternalServerError, "history_error", err.Error())
-			return
-		}
-		raw = nil
-	}
-	type historyEntry struct {
-		NodeID     string           `json:"node_id"`
-		ReceivedAt string           `json:"received_at"`
-		Metrics    metrics.Snapshot `json:"metrics"`
-	}
-	entries := make([]historyEntry, 0)
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var entry historyEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			writeError(w, http.StatusInternalServerError, "history_error", "history contains invalid JSON")
-			return
-		}
-		if entry.NodeID == id {
-			entries = append(entries, entry)
-		}
-	}
-	if len(entries) > limit {
-		entries = entries[len(entries)-limit:]
+		writeError(w, http.StatusInternalServerError, "history_error", err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"node_id": id,
