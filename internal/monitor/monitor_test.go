@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +96,52 @@ func TestTickLargeLoadIsUnknownAndSerializable(t *testing.T) {
 	if err != nil || !json.Valid(raw) {
 		t.Fatalf("event JSON invalid: err=%v raw=%s", err, raw)
 	}
+}
+
+func TestTickSanitizesNonFiniteSnapshot(t *testing.T) {
+	cfg := allThresholdsForMonitor(t)
+	m := New(cfg, func() metrics.Snapshot {
+		return metrics.Snapshot{
+			Load1:         f64(math.NaN()),
+			Load5:         f64(math.Inf(1)),
+			UptimeSeconds: f64(-1),
+			MemoryUsedPct: f64(math.NaN()),
+			DiskUsedPct:   f64(101),
+			DiskPath:      "/",
+		}
+	}, fixedNow, 1)
+	event := m.Tick()
+	if event.Status != policy.StatusUnknown {
+		t.Fatalf("status = %q, want unknown", event.Status)
+	}
+	if event.Metrics.Load1 != nil || event.Metrics.Load5 != nil || event.Metrics.UptimeSeconds != nil ||
+		event.Metrics.MemoryUsedPct != nil || event.Metrics.DiskUsedPct != nil {
+		t.Fatalf("invalid metrics were not sanitized: %+v", event.Metrics)
+	}
+	if len(event.Metrics.Errors) == 0 {
+		t.Fatal("sanitizer did not record errors")
+	}
+	raw, err := json.Marshal(event)
+	if err != nil || !json.Valid(raw) {
+		t.Fatalf("event JSON invalid: err=%v raw=%s", err, raw)
+	}
+}
+
+func allThresholdsForMonitor(t *testing.T) *policy.Config {
+	t.Helper()
+	cfg := &policy.Config{
+		Schema: policy.Schema,
+		Thresholds: policy.Thresholds{
+			Load1PerCPUWarn:   f64(1),
+			MemoryUsedPctWarn: f64(80),
+			DiskUsedPctWarn:   f64(90),
+			DiskPath:          "/",
+		},
+	}
+	if err := policy.Validate(cfg); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	return cfg
 }
 
 func TestRunEmitsJSONLines(t *testing.T) {

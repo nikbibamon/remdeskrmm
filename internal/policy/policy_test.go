@@ -108,6 +108,14 @@ func TestLoadRejectsCaseInsensitiveDuplicateKey(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsUnicodeCaseFoldDuplicateKey(t *testing.T) {
+	path := writePolicy(t, `{"schema":"remdeskrmm/policy/v1","thresholds":{"memory_used_pct_warn":80,"memory_u\u017fed_pct_warn":null}}`)
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("err = %v, want duplicate key error", err)
+	}
+}
+
 func TestEvaluateLargeLoadAndNonFiniteValuesAreUnknown(t *testing.T) {
 	cfg := allThresholds()
 	snap := snapshotWith(f64(1e308), f64(math.Inf(1)), f64(math.NaN()), "/")

@@ -106,7 +106,7 @@ func scanValue(decoder *json.Decoder) error {
 	}
 	switch delimiter {
 	case '{':
-		seen := make(map[string]struct{})
+		var keys []string
 		for decoder.More() {
 			keyToken, err := decoder.Token()
 			if err != nil {
@@ -116,11 +116,12 @@ func scanValue(decoder *json.Decoder) error {
 			if !ok {
 				return errors.New("object key is not a string")
 			}
-			normalized := strings.ToLower(key)
-			if _, exists := seen[normalized]; exists {
-				return fmt.Errorf("duplicate key %q", key)
+			for _, existing := range keys {
+				if strings.EqualFold(existing, key) {
+					return fmt.Errorf("duplicate key %q", key)
+				}
 			}
-			seen[normalized] = struct{}{}
+			keys = append(keys, key)
 			if err := scanValue(decoder); err != nil {
 				return err
 			}
