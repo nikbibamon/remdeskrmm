@@ -19,6 +19,7 @@ import (
 
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
+	"github.com/nikbibamon/remdeskrmm/internal/patchinv"
 	"github.com/nikbibamon/remdeskrmm/internal/protocol"
 	"github.com/nikbibamon/remdeskrmm/internal/secretfile"
 )
@@ -42,19 +43,23 @@ type Config struct {
 	MaxQueue  int
 	Now       func() time.Time
 	Collect   Collector
+	// CollectPatches is optional. When nil, heartbeats omit the read-only
+	// patch summary (older agents remain compatible).
+	CollectPatches func() patchinv.Summary
 }
 
 // Agent sends heartbeats to the control plane over HTTPS and keeps a bounded
 // local queue when the control plane is unreachable.
 type Agent struct {
-	baseURL   string
-	nodeID    string
-	tokenFile string
-	queueFile string
-	maxQueue  int
-	now       func() time.Time
-	collect   Collector
-	client    *http.Client
+	baseURL        string
+	nodeID         string
+	tokenFile      string
+	queueFile      string
+	maxQueue       int
+	now            func() time.Time
+	collect        Collector
+	collectPatches func() patchinv.Summary
+	client         *http.Client
 
 	mu    sync.Mutex
 	queue []protocol.Heartbeat
@@ -114,14 +119,15 @@ func New(cfg Config) (*Agent, error) {
 		tlsConfig.RootCAs = pool
 	}
 	a := &Agent{
-		baseURL:   strings.TrimRight(parsed.String(), "/"),
-		nodeID:    cfg.NodeID,
-		tokenFile: cfg.TokenFile,
-		queueFile: cfg.QueueFile,
-		maxQueue:  maxQueue,
-		now:       now,
-		collect:   cfg.Collect,
-		client:    &http.Client{Timeout: requestTimeout, Transport: &http.Transport{TLSClientConfig: tlsConfig}},
+		baseURL:        strings.TrimRight(parsed.String(), "/"),
+		nodeID:         cfg.NodeID,
+		tokenFile:      cfg.TokenFile,
+		queueFile:      cfg.QueueFile,
+		maxQueue:       maxQueue,
+		now:            now,
+		collect:        cfg.Collect,
+		collectPatches: cfg.CollectPatches,
+		client:         &http.Client{Timeout: requestTimeout, Transport: &http.Transport{TLSClientConfig: tlsConfig}},
 	}
 	if err := a.loadQueue(); err != nil {
 		return nil, err
@@ -145,12 +151,18 @@ func (a *Agent) RunOnce(ctx context.Context) error {
 		return err
 	}
 	inv, snap := a.collect()
+	var patches *patchinv.Summary
+	if a.collectPatches != nil {
+		summary := a.collectPatches()
+		patches = &summary
+	}
 	current := protocol.Heartbeat{
 		Schema:    protocol.HeartbeatSchema,
 		NodeID:    a.nodeID,
 		SentAt:    a.now().UTC().Format(time.RFC3339Nano),
 		Inventory: inv,
 		Metrics:   snap,
+		Patches:   patches,
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()

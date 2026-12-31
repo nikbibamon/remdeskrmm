@@ -21,9 +21,12 @@ import (
 
 	"github.com/nikbibamon/remdeskrmm/internal/auditlog"
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
+	"github.com/nikbibamon/remdeskrmm/internal/patchinv"
 	"github.com/nikbibamon/remdeskrmm/internal/policy"
 	"github.com/nikbibamon/remdeskrmm/internal/protocol"
+	"github.com/nikbibamon/remdeskrmm/internal/runbook"
 	"github.com/nikbibamon/remdeskrmm/internal/secretfile"
+	"github.com/nikbibamon/remdeskrmm/internal/stop"
 )
 
 const (
@@ -35,13 +38,15 @@ var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // Config configures a control-plane server.
 type Config struct {
-	AdminTokenFile string
-	ReadTokenFile  string
-	PolicyPath     string
-	StateDir       string
-	AuditFile      string
-	OfflineAfter   time.Duration
-	Now            func() time.Time
+	AdminTokenFile    string
+	ReadTokenFile     string
+	PolicyPath        string
+	StateDir          string
+	AuditFile         string
+	RunbookPolicyPath string
+	StopFile          string
+	OfflineAfter      time.Duration
+	Now               func() time.Time
 }
 
 // Server holds the in-memory fleet state and persists it as JSON on disk.
@@ -49,7 +54,9 @@ type Server struct {
 	adminToken   string
 	readToken    string
 	policyCfg    *policy.Config
+	runbookCfg   *runbook.Policy
 	stateDir     string
+	stopFile     string
 	auditPath    string
 	offlineAfter time.Duration
 	now          func() time.Time
@@ -88,6 +95,13 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	var runbookCfg *runbook.Policy
+	if strings.TrimSpace(cfg.RunbookPolicyPath) != "" {
+		runbookCfg, err = runbook.LoadPolicy(cfg.RunbookPolicyPath)
+		if err != nil {
+			return nil, err
+		}
+	}
 	offlineAfter := cfg.OfflineAfter
 	if offlineAfter <= 0 {
 		offlineAfter = defaultOfflineAfter
@@ -99,11 +113,17 @@ func New(cfg Config) (*Server, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
+	stopFile := strings.TrimSpace(cfg.StopFile)
+	if stopFile == "" {
+		stopFile = filepath.Join(cfg.StateDir, "STOP")
+	}
 	s := &Server{
 		adminToken:   adminToken,
 		readToken:    readToken,
 		policyCfg:    policyCfg,
+		runbookCfg:   runbookCfg,
 		stateDir:     cfg.StateDir,
+		stopFile:     stopFile,
 		offlineAfter: offlineAfter,
 		now:          now,
 		nodes:        map[string]*Node{},
@@ -170,6 +190,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requireAdmin(s.handleAckAlert))
 	mux.HandleFunc("GET /api/v1/audit", s.requireRead(s.handleListAudit))
 	mux.HandleFunc("GET /api/v1/audit/verify", s.requireRead(s.handleVerifyAudit))
+	mux.HandleFunc("GET /api/v1/status", s.requireRead(s.handleStatus))
+	mux.HandleFunc("GET /api/v1/runbooks", s.requireRead(s.handleListRunbooks))
 	mux.HandleFunc("POST /mcp", s.requireRead(s.handleMCP))
 	return mux
 }
@@ -260,7 +282,10 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "ok",
+		"stop_active": stop.Active(s.stopFile),
+	})
 }
 
 func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
@@ -472,6 +497,20 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, authent
 		writeError(w, http.StatusBadRequest, "node_mismatch", "heartbeat node_id does not match authenticated node")
 		return
 	}
+	if hb.Patches != nil {
+		if hb.Patches.Schema != patchinv.Schema {
+			writeError(w, http.StatusBadRequest, "bad_schema", fmt.Sprintf("patches schema %q, want %q", hb.Patches.Schema, patchinv.Schema))
+			return
+		}
+		if hb.Patches.Status != patchinv.StatusOK && hb.Patches.Status != patchinv.StatusUnknown {
+			writeError(w, http.StatusBadRequest, "bad_request", "patches status must be ok or unknown")
+			return
+		}
+		if hb.Patches.UpdateCount < 0 || hb.Patches.InstalledPackages < 0 || hb.Patches.UpdateCount != len(hb.Patches.UpdatesAvailable) {
+			writeError(w, http.StatusBadRequest, "bad_request", "patches counts are inconsistent")
+			return
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	node, exists := s.nodes[authenticatedNodeID]
@@ -490,6 +529,9 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, authent
 	node.LastSeen = at
 	node.LatestInventory = &inv
 	node.LatestMetrics = &snap
+	if hb.Patches != nil {
+		node.LatestPatches = hb.Patches
+	}
 	node.InventoryChanges = inventoryChanges(previousInventory, inv)
 	result := policy.Evaluate(s.policyCfg, snap, inv.CPUCount)
 	events := s.applyChecksLocked(node.ID, result.Checks, at)
@@ -731,6 +773,7 @@ func (s *Server) nodeViewLocked(node *Node) NodeView {
 		Status:           status,
 		LatestMetrics:    node.LatestMetrics,
 		LatestInventory:  node.LatestInventory,
+		LatestPatches:    node.LatestPatches,
 		InventoryChanges: node.InventoryChanges,
 		ActiveAlerts:     activeAlerts,
 	}

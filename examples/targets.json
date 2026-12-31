@@ -1,0 +1,7 @@
+{
+  "schema": "remdeskrmm/targets/v1",
+  "targets": [
+    {"id": "web-1", "groups": ["web"]},
+    {"id": "db-1", "groups": ["db"]}
+  ]
+}

@@ -12,8 +12,10 @@ The current observation prototype has two modes in one static binary:
   and inventory diffs.
 
 It does **not** execute shell commands, provide remote desktop/file management, patch
-management, or run a multi-tenant production fleet yet. Planned work is on the
-[roadmap](ROADMAP.md).
+installation, or run a multi-tenant production fleet yet. Planned work is on the
+[roadmap](ROADMAP.md). The P2 preparation adds read-only apt/dpkg patch visibility, runbook
+dry-run policies with a local STOP latch, and a read-only status/runbooks contract for the
+PWA; it still executes no commands.
 
 ## Build
 
@@ -45,6 +47,10 @@ bin/remdeskrmm server  --admin-token-file var/admin.token --policy examples/poli
                        --state-dir var/controlplane --addr 127.0.0.1:8091
 bin/remdeskrmm agent   --server https://rmm.example.com --node-id web-1 \
                        --token-file var/node.token --once
+bin/remdeskrmm patches --root /
+bin/remdeskrmm runbook validate --policy runbooks.json
+bin/remdeskrmm runbook dry-run --policy runbooks.json --runbook nginx-check \
+                       --targets targets.json --stop-file var/STOP
 ```
 
 | Command | Output / role |
@@ -57,6 +63,8 @@ bin/remdeskrmm agent   --server https://rmm.example.com --node-id web-1 \
 | `server` | Control-plane API over HTTP (prefer TLS or a TLS reverse proxy) |
 | `agent` | Outbound HTTPS heartbeat sender with bounded local queue |
 | `audit verify --file <path>` | Verify the control-plane hash-chained audit log (`remdeskrmm/audit_verify/v1`) |
+| `patches` | Read-only package update inventory from local dpkg/apt metadata (`remdeskrmm/patches/v1`) |
+| `runbook validate` / `runbook dry-run` | Validate fixed-argv runbook policy or print deterministic dry-run plan (`remdeskrmm/runbook_plan/v1`); never executes |
 
 `check` exit codes:
 
@@ -143,6 +151,8 @@ node token.
 | `POST /api/v1/alerts/{id}/ack` | Acknowledge a firing alert (`{\"actor\":\"...\"}`) (admin) |
 | `GET /api/v1/audit?limit=N` | Recent hash-chained audit entries (default 100, max 1000) |
 | `GET /api/v1/audit/verify` | Verify sequence, previous-link and entry hashes; reports `valid`/`error` |
+| `GET /api/v1/status` | Read-only operator summary: `status`, `stop_active`, node/patch/alert/audit counts (admin or read-only token) |
+| `GET /api/v1/runbooks` | Read-only loaded runbook policies and `stop_active`; never executes (admin or read-only token) |
 | `POST /mcp` | Read-only MCP JSON-RPC endpoint (admin or read-only token) |
 
 ### Read-only MCP endpoint
@@ -180,8 +190,69 @@ Behaviour:
 - Optional read-only token cannot create/rotate/revoke nodes, ack alerts or call any MCP
   mutation (MCP has read-only tools only). It must be a separate file and differ from admin.
 - Current limits: single-tenant control plane, two static roles only (no per-user accounts/SSO),
-  no PostgreSQL/scale benchmark, no shell/remote execution, no patch/RDP/file-manager. JSON state
-  is for the observation prototype, not a multi-tenant production store.
+  no PostgreSQL/scale benchmark, no shell/remote execution, no remote patch installation/RDP/file
+  manager. P2 is preparation only: runbooks are policy+**dry-run** (no execution), and patch
+  visibility parses apt/dpkg metadata only (RPM/dnf databases are unsupported and reported as
+  `unknown`). JSON state is for the observation prototype, not a multi-tenant production store.
+
+## P2 read-only preparation
+
+### Read-only patch visibility (apt/dpkg)
+
+`patches --root <dir>` reads `var/lib/dpkg/status` and apt `var/lib/apt/lists/*Packages`
+lists (plain or `.gz`) without a shell, network or writes. It emits schema
+`remdeskrmm/patches/v1` with `status` (`ok` or `unknown`), `manager` (`apt` or `unknown`),
+`installed_packages`, `update_count`, sorted `updates_available` and `errors`.
+`status=unknown` covers missing metadata, unreadable files or unsupported `.lz4/.xz/.bz2`
+lists; `updates_available` is then an empty array, never a fabricated healthy zero. The
+`patches` command exits 2 when status is `unknown` (the JSON is still printed).
+
+`agent --patch-root <dir>` (default `/`; empty disables) includes the optional read-only
+patch summary in heartbeats. The control plane validates its schema/counts, stores
+`latest_patches` per node and exposes it via node GET/list and the read-only MCP node tool.
+`GET /api/v1/status` reports `patch_known_nodes`, `patch_unknown_nodes` and
+`patch_updates_total` (unknown nodes are not counted as zero). RPM/dnf databases are not
+parsed by this stdlib-only no-shell collector and must be treated as `unknown`.
+
+### Runbook dry-run, STOP and idempotency
+
+Runbook policies use schema `remdeskrmm/runbook-policy/v1` with fixed `argv` arrays and
+node `groups` (no shell strings, no caller-supplied argv override):
+
+```json
+{"schema":"remdeskrmm/runbook-policy/v1","runbooks":[
+  {"id":"nginx-check","description":"Validate nginx config",
+   "argv":["/usr/bin/nginx","-t"],"groups":["web"],"timeout_seconds":30}
+]}
+```
+
+`runbook validate --policy <file>` validates the policy fail-closed (strict JSON, duplicate
+keys/unknown fields rejected, unique ids, absolute clean `argv[0]`, safe arguments, valid
+groups, timeout 1..3600). `runbook dry-run --policy <file> --runbook <id> --targets
+<targets.json> [--applied-file <ledger.json>] [--stop-file <path>]` emits a deterministic
+sequential plan (`remdeskrmm/runbook_plan/v1`): targets are sorted by node id, group
+mismatches are `skipped_group_mismatch`, already applied keys are
+`skipped_already_applied`, and an active local STOP file blocks every node with
+`blocked_stop`. `executed` is always `false`; the package contains no shell/exec code.
+Idempotency keys are `sha256` over runbook id + node id + fixed argv.
+
+The server loads an optional `-runbook-policy <file>` for read-only display and uses
+`-stop-file <path>` (default `<state-dir>/STOP`) as the local STOP latch. Creating that file
+locally makes `/healthz` report `stop_active:true`, `/api/v1/status` report
+`status:"stopped"`, and `/api/v1/runbooks` report `stop_active:true`. No remote endpoint
+executes runbooks or toggles STOP.
+
+### Health, status and PWA contract
+
+`GET /healthz` stays public and now reports `{"status":"ok","stop_active":<bool>}`.
+`GET /api/v1/status` (admin or read-only token) returns schema `remdeskrmm/status/v1` with
+`status`, `stop_active`, `nodes_total`, `nodes_online`, `alerts_firing`, `runbook_policies`,
+`patch_known_nodes`, `patch_unknown_nodes`, `patch_updates_total`, `audit_valid`,
+`audit_entries` and `server_time`. `GET /api/v1/runbooks` returns schema
+`remdeskrmm/runbooks/v1` with the loaded policies and `stop_active`. Both are read-only;
+admin/read roles and the six-tool read-only MCP surface are unchanged. The exact PWA
+integration contract is in [docs/PWA_INFRA_CONTRACT.md](docs/PWA_INFRA_CONTRACT.md); it is a
+contract only (no changes to the PWA repository or the wB7 branch).
 
 ## Measurement rules
 
@@ -220,6 +291,11 @@ internal/agent/       HTTPS heartbeat sender and bounded queue
 internal/protocol/    versioned heartbeat wire types
 internal/secretfile/  0600 token-file reader
 internal/procfs/      /proc parsing helpers
+internal/strictjson/  strict JSON decoding (duplicate keys/unknown fields rejected)
+internal/runbook/     fixed-argv runbook policies, dry-run plans, STOP/idempotency
+internal/patchinv/    read-only dpkg/apt patch inventory
+internal/stop/        local STOP latch check
+docs/PWA_INFRA_CONTRACT.md  read-only PWA infrastructure-state contract
 examples/policy.json  example threshold config
 testdata/             synthetic /proc and os-release fixtures
 ```
