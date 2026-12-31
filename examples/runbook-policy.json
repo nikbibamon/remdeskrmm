@@ -1,0 +1,19 @@
+{
+  "schema": "remdeskrmm/runbook-policy/v1",
+  "runbooks": [
+    {
+      "id": "nginx-check",
+      "description": "Validate nginx configuration (dry-run policy)",
+      "argv": ["/usr/bin/nginx", "-t"],
+      "groups": ["web"],
+      "timeout_seconds": 30
+    },
+    {
+      "id": "disk-check",
+      "description": "Show filesystem usage (dry-run policy)",
+      "argv": ["/usr/bin/df", "-h"],
+      "groups": ["db"],
+      "timeout_seconds": 30
+    }
+  ]
+}

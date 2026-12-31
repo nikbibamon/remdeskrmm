@@ -5,6 +5,7 @@ package protocol
 import (
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
+	"github.com/nikbibamon/remdeskrmm/internal/patchinv"
 )
 
 const (
@@ -19,6 +20,7 @@ type Heartbeat struct {
 	SentAt    string              `json:"sent_at"`
 	Inventory inventory.Inventory `json:"inventory"`
 	Metrics   metrics.Snapshot    `json:"metrics"`
+	Patches   *patchinv.Summary   `json:"patches,omitempty"`
 }
 
 // HeartbeatAck is the control plane's response to an accepted heartbeat.

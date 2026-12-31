@@ -23,7 +23,10 @@ import (
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
 	"github.com/nikbibamon/remdeskrmm/internal/monitor"
+	"github.com/nikbibamon/remdeskrmm/internal/patchinv"
 	"github.com/nikbibamon/remdeskrmm/internal/policy"
+	"github.com/nikbibamon/remdeskrmm/internal/runbook"
+	"github.com/nikbibamon/remdeskrmm/internal/stop"
 )
 
 const (
@@ -71,6 +74,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdAgent(args[1:], stdout, stderr)
 	case "audit":
 		return cmdAudit(args[1:], stdout, stderr)
+	case "patches":
+		return cmdPatches(args[1:], stdout, stderr)
+	case "runbook":
+		return cmdRunbook(args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return exitOK
@@ -93,6 +100,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  server     Run the fleet control plane (HTTPS/HTTP API)")
 	fmt.Fprintln(w, "  agent      Send HTTPS heartbeats with a bounded local queue")
 	fmt.Fprintln(w, "  audit      Verify the control-plane hash-chained audit log")
+	fmt.Fprintln(w, "  patches    Read-only package update inventory (dpkg/apt metadata)")
+	fmt.Fprintln(w, "  runbook    Validate runbook policies or build a dry-run rollout plan")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Local commands open no network connections and execute no commands.")
 }
@@ -269,6 +278,8 @@ func cmdServer(args []string, stdout, stderr io.Writer) int {
 	adminTokenFile := fs.String("admin-token-file", "", "path to admin bearer token file (0600, required)")
 	readTokenFile := fs.String("read-token-file", "", "optional path to read-only bearer token file (0600)")
 	policyPath := fs.String("policy", "", "path to threshold JSON policy (required)")
+	runbookPolicy := fs.String("runbook-policy", "", "optional path to runbook policy JSON (read-only display)")
+	stopFile := fs.String("stop-file", "", "local STOP latch file (default <state-dir>/STOP)")
 	tlsCert := fs.String("tls-cert", "", "TLS certificate file (optional; requires -tls-key)")
 	tlsKey := fs.String("tls-key", "", "TLS private key file (optional; requires -tls-cert)")
 	offlineAfter := fs.Duration("offline-after", 90*time.Second, "mark node offline after this duration without heartbeat")
@@ -287,11 +298,13 @@ func cmdServer(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	srv, err := controlplane.New(controlplane.Config{
-		AdminTokenFile: *adminTokenFile,
-		ReadTokenFile:  *readTokenFile,
-		PolicyPath:     *policyPath,
-		StateDir:       *stateDir,
-		OfflineAfter:   *offlineAfter,
+		AdminTokenFile:    *adminTokenFile,
+		ReadTokenFile:     *readTokenFile,
+		PolicyPath:        *policyPath,
+		StateDir:          *stateDir,
+		RunbookPolicyPath: *runbookPolicy,
+		StopFile:          *stopFile,
+		OfflineAfter:      *offlineAfter,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "server:", err)
@@ -346,6 +359,7 @@ func cmdAgent(args []string, stdout, stderr io.Writer) int {
 	procDir := fs.String("proc-dir", defaultProcDir, "path to the proc filesystem")
 	osReleasePath := fs.String("os-release", defaultOSRelease, "path to os-release")
 	diskPath := fs.String("disk-path", defaultDiskPath, "filesystem path to measure")
+	patchRoot := fs.String("patch-root", "/", "root for read-only dpkg/apt patch inventory; empty disables")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
@@ -360,6 +374,12 @@ func cmdAgent(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "agent: --interval must be positive, got %s\n", *interval)
 		return exitError
 	}
+	var collectPatches func() patchinv.Summary
+	if *patchRoot != "" {
+		collectPatches = func() patchinv.Summary {
+			return patchinv.Collect(*patchRoot, time.Now())
+		}
+	}
 	a, err := agent.New(agent.Config{
 		ServerURL: *serverURL,
 		NodeID:    *nodeID,
@@ -370,6 +390,7 @@ func cmdAgent(args []string, stdout, stderr io.Writer) int {
 		Collect: func() (inventory.Inventory, metrics.Snapshot) {
 			return inventory.Collect(*procDir, *osReleasePath), metrics.Collect(*procDir, *diskPath)
 		},
+		CollectPatches: collectPatches,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "agent:", err)
@@ -391,6 +412,101 @@ func cmdAgent(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	return exitOK
+}
+
+func cmdPatches(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("patches", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	root := fs.String("root", "/", "filesystem root containing var/lib/dpkg and var/lib/apt/lists")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitError
+	}
+	summary := patchinv.Collect(*root, time.Now())
+	if writeJSON(stdout, stderr, summary) != exitOK {
+		return exitError
+	}
+	if summary.Status != patchinv.StatusOK {
+		return exitError
+	}
+	return exitOK
+}
+
+func cmdRunbook(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: remdeskrmm runbook <validate|dry-run> [flags]")
+		return exitError
+	}
+	switch args[0] {
+	case "validate":
+		fs := flag.NewFlagSet("runbook validate", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		policyPath := fs.String("policy", "", "path to runbook policy JSON (required)")
+		if err := fs.Parse(args[1:]); err != nil {
+			if err == flag.ErrHelp {
+				return exitOK
+			}
+			return exitError
+		}
+		if *policyPath == "" {
+			fmt.Fprintln(stderr, "runbook validate: --policy is required")
+			return exitError
+		}
+		cfg, err := runbook.LoadPolicy(*policyPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "runbook validate:", err)
+			return exitError
+		}
+		return writeJSON(stdout, stderr, map[string]any{
+			"schema":   "remdeskrmm/runbook_policy_check/v1",
+			"valid":    true,
+			"runbooks": len(cfg.Runbooks),
+		})
+	case "dry-run":
+		fs := flag.NewFlagSet("runbook dry-run", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		policyPath := fs.String("policy", "", "path to runbook policy JSON (required)")
+		runbookID := fs.String("runbook", "", "runbook id from policy (required)")
+		targetsPath := fs.String("targets", "", "path to targets JSON (required)")
+		appliedPath := fs.String("applied-file", "", "optional idempotency ledger JSON")
+		stopFile := fs.String("stop-file", "var/STOP", "local STOP latch file")
+		if err := fs.Parse(args[1:]); err != nil {
+			if err == flag.ErrHelp {
+				return exitOK
+			}
+			return exitError
+		}
+		if *policyPath == "" || *runbookID == "" || *targetsPath == "" {
+			fmt.Fprintln(stderr, "runbook dry-run: --policy, --runbook and --targets are required")
+			return exitError
+		}
+		cfg, err := runbook.LoadPolicy(*policyPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "runbook dry-run:", err)
+			return exitError
+		}
+		targets, err := runbook.LoadTargets(*targetsPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "runbook dry-run:", err)
+			return exitError
+		}
+		applied, err := runbook.LoadApplied(*appliedPath)
+		if err != nil {
+			fmt.Fprintln(stderr, "runbook dry-run:", err)
+			return exitError
+		}
+		plan, err := runbook.PlanRunbook(cfg, *runbookID, targets, applied, stop.Active(*stopFile), time.Now().UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			fmt.Fprintln(stderr, "runbook dry-run:", err)
+			return exitError
+		}
+		return writeJSON(stdout, stderr, plan)
+	default:
+		fmt.Fprintf(stderr, "unknown runbook command %q\n", args[0])
+		return exitError
+	}
 }
 
 type auditVerifyOutput struct {

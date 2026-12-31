@@ -3,6 +3,7 @@ package controlplane
 import (
 	"github.com/nikbibamon/remdeskrmm/internal/inventory"
 	"github.com/nikbibamon/remdeskrmm/internal/metrics"
+	"github.com/nikbibamon/remdeskrmm/internal/patchinv"
 )
 
 // Node is the persisted control-plane record for one host. TokenHash is never
@@ -17,6 +18,7 @@ type Node struct {
 	LastSeen         string               `json:"last_seen,omitempty"`
 	LatestMetrics    *metrics.Snapshot    `json:"latest_metrics,omitempty"`
 	LatestInventory  *inventory.Inventory `json:"latest_inventory,omitempty"`
+	LatestPatches    *patchinv.Summary    `json:"latest_patches,omitempty"`
 	InventoryChanges []FieldChange        `json:"inventory_changes,omitempty"`
 }
 
@@ -52,6 +54,7 @@ type NodeView struct {
 	Status           string               `json:"status"`
 	LatestMetrics    *metrics.Snapshot    `json:"latest_metrics,omitempty"`
 	LatestInventory  *inventory.Inventory `json:"latest_inventory,omitempty"`
+	LatestPatches    *patchinv.Summary    `json:"latest_patches,omitempty"`
 	InventoryChanges []FieldChange        `json:"inventory_changes,omitempty"`
 	ActiveAlerts     int                  `json:"active_alerts"`
 }
@@ -64,6 +67,8 @@ type NodeSummary struct {
 	LastSeen     string            `json:"last_seen,omitempty"`
 	Status       string            `json:"status"`
 	ActiveAlerts int               `json:"active_alerts"`
+	PatchStatus  string            `json:"patch_status,omitempty"`
+	PatchUpdates *int              `json:"patch_updates,omitempty"`
 }
 
 type HistoryEntry struct {

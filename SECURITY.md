@@ -44,10 +44,24 @@ The observation prototype contains:
   reordering. This is not tamper-proof against a host administrator who rewrites the entire
   file; external checkpoint anchoring is still required.
 - No shell execution, no remote command execution, no file manager or remote desktop.
+- P2 read-only preparation: `runbook validate`/`dry-run` validates fixed-argv policies and
+  emits deterministic plans only (`executed:false`, no `os/exec` or remote call); the local
+  STOP file (`<state-dir>/STOP` or `--stop-file`) blocks all planned nodes and is exposed
+  read-only in `/healthz`, `/api/v1/status`, `/api/v1/runbooks` with no remote toggle.
+- `patches` and the optional agent patch collector read local dpkg/apt metadata files only
+  (no shell/network/writes). Missing/unreadable/unsupported metadata (including RPM/dnf and
+  `.lz4` lists) is `status:"unknown"` and never zero. `/api/v1/status` reports known vs
+  unknown patch nodes separately.
+- `GET /api/v1/status` and `GET /api/v1/runbooks` require the existing admin/read bearer
+  token; `POST /mcp` stays read-only with the same six tools. No admin expansion, no new
+  mutation endpoints, no public control plane.
+- The PWA integration is a contract document only (`docs/PWA_INFRA_CONTRACT.md`); no PWA
+  repository or wB7 branch files were changed.
 
 Current limitations: single-tenant JSON state (not a multi-tenant production store), only
 static admin/read token roles (no per-user accounts/SSO), no PostgreSQL/scale benchmark, no
-history retention/compaction, and no independent external audit anchor yet. MCP is read-only;
-remote remediation and AI-agent mutating actions remain future phases and must add default-deny
+history retention/compaction, and no independent external audit anchor yet. Patch visibility
+supports apt/dpkg metadata only; RPM/dnf remains `unknown`. Runbook execution/remote
+remediation and AI-agent mutating actions remain future phases and must add default-deny
 policies, explicit approvals, local STOP priority, replay protection and independent audit
 checkpoints before being enabled.

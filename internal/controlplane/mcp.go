@@ -212,6 +212,7 @@ func (s *Server) mcpNodesList(rawArgs json.RawMessage) any {
 	out := make([]NodeSummary, 0, len(ids))
 	for _, id := range ids {
 		view := s.nodeViewLocked(s.nodes[id])
+		patchStatus, patchUpdates := patchSummaryFields(view.LatestPatches)
 		out = append(out, NodeSummary{
 			ID:           view.ID,
 			Name:         view.Name,
@@ -220,6 +221,8 @@ func (s *Server) mcpNodesList(rawArgs json.RawMessage) any {
 			LastSeen:     view.LastSeen,
 			Status:       view.Status,
 			ActiveAlerts: view.ActiveAlerts,
+			PatchStatus:  patchStatus,
+			PatchUpdates: patchUpdates,
 		})
 	}
 	return mcpToolResult(map[string]any{"nodes": out})

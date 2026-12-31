@@ -35,6 +35,30 @@ Evidence available: unit/integration tests for heartbeat auth, token rotation/re
 TLS failure/success, bounded queue, alerts/ack, process/port checks, audit tamper detection and
 a two-node scenario (see tests).
 
+## P2 read-only preparation (feature branch)
+
+Implemented without remote execution or a public control plane:
+- Fixed-argv runbook policies (`remdeskrmm/runbook-policy/v1`) with strict validation,
+  group targeting, deterministic sequential dry-run plans (`remdeskrmm/runbook_plan/v1`),
+  idempotency keys (`skipped_already_applied`), STOP priority (`blocked_stop`) and
+  out-of-policy denial. No command execution code exists; `executed` is always `false`.
+- Local STOP latch (`<state-dir>/STOP` on the server, `--stop-file` for the CLI) reflected
+  read-only in `/healthz`, `/api/v1/status` and `/api/v1/runbooks`; no remote toggle.
+- Read-only apt/dpkg patch visibility: `patches` scans local dpkg status + apt `Packages`
+  lists (plain or `.gz`), missing/unknown/unsupported metadata is `status:"unknown"` (never
+  zero); optional heartbeat summary stored as `latest_patches` and exposed via node views
+  and MCP `rmm_node_get`/`rmm_nodes_list` (existing six read-only tools unchanged).
+- `GET /api/v1/status` (`remdeskrmm/status/v1`) with node/patch/alert counts and audit
+  verification; `GET /api/v1/runbooks` for read-only policy display; exact PWA contract in
+  [`docs/PWA_INFRA_CONTRACT.md`](docs/PWA_INFRA_CONTRACT.md) (no PWA changes applied).
+- Tests: runbook validation/dry-run/STOP/idempotency, patch inventory fixtures and unknown
+  cases, status/runbooks auth and audit tamper, agent heartbeat patch summary.
+
+Not implemented (future phases/owner decisions): actual runbook execution or remote shell,
+patch installation, dnf/rpm database parsers (reported as `unknown`), external audit anchor,
+multi-tenant/RBAC. Evidence must be checked against the feature branch receipt before
+claiming P2 parity.
+
 ## v2 — alerts and tvijo.com integration
 
 - tvijo.com dashboard, accounts, and billing (Python + Next.js)
